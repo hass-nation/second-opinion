@@ -16,6 +16,7 @@ from uagents_core.contrib.protocols.chat import ChatMessage, TextContent
 from uagents_core.envelope import Envelope
 from uagents_core.identity import Identity
 from uagents_core.utils.messages import parse_envelope, send_message_to_agent
+from uagents_core.utils.registration import register_chat_agent, RegistrationRequestCredentials
 
 from demo import demo_debate
 from engine import debate, ROLES, inference_configured
@@ -25,8 +26,33 @@ app.add_middleware(CORSMiddleware, allow_origins=os.getenv("CORS_ORIGINS","http:
 DB = os.getenv("SECOND_OPINION_DB", "second_opinion.db")
 API_ACCESS_TOKEN = os.getenv("API_ACCESS_TOKEN")
 SEED = os.getenv("AGENT_SEED_PHRASE")
+AGENTVERSE_KEY = os.getenv("AGENTVERSE_KEY")
+AGENTVERSE_AGENT_NAME = os.getenv("AGENTVERSE_AGENT_NAME", "Second Opinion")
+AGENTVERSE_AGENT_ENDPOINT = os.getenv(
+    "AGENTVERSE_AGENT_ENDPOINT", "https://second-opinion-7egk.onrender.com/chat"
+)
 agent_identity = Identity.from_seed(SEED, 0) if SEED else None
 acp_semaphore = asyncio.Semaphore(2)
+
+@app.on_event("startup")
+async def register_agentverse_agent():
+    if not AGENTVERSE_KEY or not SEED:
+        print("Agentverse registration skipped: credentials are not configured")
+        return
+    try:
+        await asyncio.to_thread(
+            register_chat_agent,
+            AGENTVERSE_AGENT_NAME,
+            AGENTVERSE_AGENT_ENDPOINT,
+            active=True,
+            credentials=RegistrationRequestCredentials(
+                agentverse_api_key=AGENTVERSE_KEY,
+                agent_seed_phrase=SEED,
+            ),
+        )
+        print("Agentverse registration submitted")
+    except Exception as exc:
+        print("Agentverse registration failed:", type(exc).__name__)
 
 def connect():
     c = sqlite3.connect(DB, timeout=10)
