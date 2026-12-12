@@ -6,7 +6,9 @@ import os
 from contextlib import closing
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse, PlainTextResponse
+from fastapi.responses import StreamingResponse, PlainTextResponse, FileResponse
+from pathlib import Path
+from demo import demo_debate
 from pydantic import BaseModel, Field
 from engine import debate, ROLES
 
@@ -44,9 +46,16 @@ async def emit(case_id, kind, payload):
     with closing(connect()) as c, c:
         c.execute("INSERT INTO events(case_id,kind,payload) VALUES(?,?,?)",(case_id,kind,json.dumps(payload)))
 
+@app.get("/", include_in_schema=False)
+def index():
+    return FileResponse(Path(__file__).with_name("demo.html"))
+
+def offline():
+    return not (os.getenv("NEBIUS_API_KEY") and os.getenv("NEBIUS_MODEL"))
+
 @app.get("/health")
 def health():
-    return {"status":"ok","inference_configured":bool(os.getenv("NEBIUS_API_KEY") and os.getenv("NEBIUS_MODEL"))}
+    return {"status":"ok","inference_configured":not offline(),"mode":"offline_demo" if offline() else "live"}
 
 @app.get("/api/agents")
 def agents():
@@ -63,7 +72,7 @@ async def run_case(case_id,payload):
     async def publish(kind,data):
         await emit(case_id,kind,data)
     try:
-        verdict,evidence=await debate(payload,publish)
+        verdict,evidence=await (demo_debate if offline() else debate)(payload,publish)
         with closing(connect()) as c,c:
             for description in verdict.get("proposed_actions",[]):
                 if isinstance(description,str) and description.strip():
