@@ -18,5 +18,5 @@ def numeric_checks(documents):
     findings=[]
     for (metric,currency),items in groups.items():
         if len({Decimal(i["amount"]) for i in items})>1 and len({i["document_id"] for i in items})>1:
-            findings.append({"metric":metric,"currency":currency,"status":"potential_discrepancy","observations":items,"note":"Check reporting periods, entities and accounting definitions before concluding contradiction."})
+            findings.append({"id":"N"+str(len(findings)+1),"metric":metric,"currency":currency,"status":"potential_discrepancy","observations":items,"note":"Check reporting periods, entities and accounting definitions before concluding contradiction."})
     return findings
