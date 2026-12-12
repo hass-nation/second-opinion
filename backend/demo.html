@@ -1,9 +1,463 @@
-<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Second Opinion</title><style>
-*{box-sizing:border-box}body{background:#101521;color:#e8edf5;font:16px system-ui;margin:0}main{max-width:1050px;margin:auto;padding:32px}h1{letter-spacing:-1px}small{color:#9db0ce}section{background:#192233;padding:22px;border:1px solid #34415a;border-radius:12px;margin:18px 0}textarea,input{width:100%;background:#0e1522;color:white;border:1px solid #40516e;border-radius:6px;padding:12px;font:inherit;margin:8px 0}button,a{color:#fff;background:#455ed0;border:0;padding:10px 15px;border-radius:6px;cursor:pointer;font:inherit}button:disabled{opacity:.5}article{border-left:3px solid #8297fc;padding:12px;margin:12px 0;background:#111a29}pre{white-space:pre-wrap;overflow-wrap:anywhere}label{display:block;margin-top:12px}#status{color:#b8c6ff}</style><main><small>DECISION ASSURANCE / LOCAL MVP</small><h1>Second Opinion</h1><p id="mode">Checking inference configuration…</p><section><label>Decision<input id="question" value="Should we proceed with this fictional acquisition?"></label><label>Document A<textarea id="a">Revenue was £10 million.</textarea></label><label>Document B<textarea id="b">Revenue was £7 million.</textarea></label><button id="run">Convene panel</button> <span id="status"></span></section><section><h2>Debate arena</h2><div id="events"></div></section><section><h2>Investigation tasks</h2><div id="actions"></div><p><a id="report" hidden target="_blank">Open decision report</a></p></section></main><script>
-const el=id=>document.getElementById(id);let stream;
-async function api(path,method="GET",body){const r=await fetch(path,{method,headers:{"Content-Type":"application/json"},...(body?{body:JSON.stringify(body)}:{})});if(!r.ok)throw Error(await r.text());return r.json()}
-api("/health").then(h=>el("mode").textContent=h.mode==="offline_demo"?"Offline demonstration — scripted roles, real deterministic checks; no AI inference.":"Live inference mode — configured models are used.").catch(e=>el("mode").textContent=e.message);
-function show(kind,data){const card=document.createElement("article"), title=document.createElement("strong"), pre=document.createElement("pre");title.textContent=kind.replaceAll("_"," ")+" / "+(data.agent||data.mode||"");pre.textContent=JSON.stringify(data,null,2);card.append(title,pre);el("events").append(card)}
-async function actions(id){el("actions").replaceChildren();for(const a of await api("/api/cases/"+id+"/actions")){const card=document.createElement("article"),p=document.createElement("p"),b=document.createElement("button");p.textContent=a.description+" — "+a.status;b.textContent="Approve internal task";b.disabled=a.status!=="proposed";b.onclick=async()=>{b.disabled=true;try{await api("/api/cases/"+id+"/actions/"+a.id+"/approve","POST");await actions(id)}catch(e){b.disabled=false;alert(e.message)}};card.append(p,b);el("actions").append(card)}el("report").href="/api/cases/"+id+"/report";el("report").hidden=false}
-el("run").onclick=async()=>{el("run").disabled=true;el("events").replaceChildren();el("actions").replaceChildren();el("report").hidden=true;el("status").textContent="Running";let failed=false;try{const {id}=await api("/api/cases","POST",{question:el("question").value,documents:[{id:"a",text:el("a").value},{id:"b",text:el("b").value}]});await api("/api/cases/"+id+"/start","POST");stream=new EventSource("/api/cases/"+id+"/stream");for(const k of ["case_started","agent_argument","rebuttal","evidence_verified","verdict","action_proposed","error","done"])stream.addEventListener(k,async e=>{if(!e.data)return;const data=JSON.parse(e.data);show(k,data);if(k==="error")failed=true;if(k==="done"){stream.close();el("run").disabled=false;el("status").textContent=failed?"Failed":"Complete";if(!failed)try{await actions(id)}catch(err){show("error",{message:err.message})}}});stream.onerror=e=>{if(e.data)return;stream.close();el("status").textContent="Connection lost";el("run").disabled=false}}catch(e){el("status").textContent=e.message;el("run").disabled=false}};
-</script></html>
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#f4f2eb">
+<title>Second Opinion — Decision Assurance</title>
+<style>
+:root{--paper:#f4f2eb;--ink:#1c2625;--muted:#68716e;--line:#d8d8cf;--card:#fbfaf6;--dark:#172321;--dark2:#24332f;--mint:#b9f18b;--orange:#db704d;--blue:#728bce;--radius:18px;--shadow:0 12px 35px #1623210d}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth}
+body{margin:0;background:var(--paper);color:var(--ink);font:15px/1.5 Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
+button,input,textarea{font:inherit}
+button{cursor:pointer}
+a{color:inherit}
+.topbar{height:68px;padding:0 clamp(18px,4vw,56px);display:flex;align-items:center;justify-content:space-between;border-bottom:1px solid var(--line);background:#f4f2ebee;position:sticky;top:0;z-index:10;backdrop-filter:blur(14px)}
+.brand{display:flex;align-items:center;gap:11px;font-size:13px;font-weight:850;letter-spacing:.11em}
+.mark{width:29px;height:29px;border-radius:9px;background:var(--dark);color:var(--mint);display:grid;place-items:center;font-size:15px}
+.top-right{display:flex;align-items:center;gap:14px}
+.state-pill{display:inline-flex;align-items:center;gap:8px;padding:7px 11px;border:1px solid var(--line);border-radius:999px;font-size:11px;letter-spacing:.06em;text-transform:uppercase;color:var(--muted);font-weight:800}
+.dot{width:7px;height:7px;border-radius:50%;background:#d5a43b}
+.dot.live{background:#4e9c5b;box-shadow:0 0 0 3px #4e9c5b20}
+.dot.offline{background:#d78a45}
+.ghost-btn{border:1px solid var(--line);background:transparent;color:var(--ink);border-radius:10px;padding:8px 11px;font-size:12px;font-weight:700}
+.shell{max-width:1280px;margin:auto;padding:42px clamp(18px,4vw,56px) 72px}
+.hero{display:grid;grid-template-columns:minmax(0,1fr) 260px;gap:28px;align-items:end;padding:22px 0 34px}
+.eyebrow{font-size:11px;font-weight:850;letter-spacing:.17em;text-transform:uppercase;color:#67706c}
+.hero h1{font-family:Georgia,"Times New Roman",serif;font-weight:500;font-size:clamp(42px,6vw,74px);line-height:.97;letter-spacing:-.055em;margin:14px 0 15px;max-width:760px}
+.hero h1 em{font-style:italic;color:#61816e}
+.hero-copy{max-width:650px;color:#646e6a;font-size:16px;margin:0}
+.hero-note{padding:17px 18px;border-left:2px solid #8aa887;color:#53615a;font-size:12px;line-height:1.6}
+.hero-note strong{display:block;color:var(--ink);font-size:11px;text-transform:uppercase;letter-spacing:.1em;margin-bottom:5px}
+.layout{display:grid;grid-template-columns:minmax(0,1.17fr) minmax(330px,.83fr);gap:20px;align-items:start}
+.panel{background:var(--card);border:1px solid var(--line);border-radius:var(--radius);box-shadow:var(--shadow)}
+.panel-head{display:flex;justify-content:space-between;align-items:start;gap:18px;padding:22px 24px 17px;border-bottom:1px solid #e7e6df}
+.panel-head h2,.panel-head h3{margin:0;font-size:17px;letter-spacing:-.025em}
+.panel-head p{margin:5px 0 0;color:var(--muted);font-size:12px}
+.panel-content{padding:21px 24px 25px}
+.section-label{font-size:10px;font-weight:850;letter-spacing:.14em;text-transform:uppercase;color:#6f7871;margin:0 0 9px}
+label.field-label{display:block;font-size:12px;font-weight:750;margin:18px 0 7px}
+textarea,input[type=text],input[type=password]{width:100%;background:#fff;border:1px solid #d8d9d1;border-radius:10px;padding:12px 13px;color:var(--ink);outline:0;transition:border-color .15s,box-shadow .15s}
+textarea:focus,input:focus{border-color:#719177;box-shadow:0 0 0 3px #71917720}
+textarea{resize:vertical;min-height:90px}
+#question{min-height:76px}
+.helper{font-size:11px;color:#78817c;margin:6px 0 0}
+.case-toolbar{display:flex;align-items:center;justify-content:space-between;gap:12px;margin:18px 0 8px}
+.case-toolbar .section-label{margin:0}
+.text-btn{border:0;background:none;color:#52715e;font-size:12px;font-weight:800;padding:5px}
+.text-btn:hover{text-decoration:underline}
+.documents{display:grid;gap:10px}
+.doc-card{border:1px solid #e1e1d8;background:#fff;border-radius:12px;overflow:hidden}
+.doc-top{display:flex;align-items:center;gap:9px;padding:10px 12px 0}
+.doc-index{width:24px;height:24px;border-radius:7px;display:grid;place-items:center;background:#edf0e7;font-size:10px;font-weight:850;color:#5e6d5c;flex:none}
+.doc-title{border:0!important;box-shadow:none!important;background:transparent!important;padding:6px 5px!important;font-weight:750;font-size:12px}
+.doc-remove{margin-left:auto;border:0;background:none;color:#89908b;font-size:18px;padding:2px 7px}
+.doc-card textarea{border:0;border-radius:0;box-shadow:none;min-height:80px;padding:7px 16px 14px;font-size:13px;line-height:1.55}
+.doc-card textarea:focus{box-shadow:none}
+.primary-btn{background:var(--dark);color:#f5f4ed;border:0;border-radius:11px;padding:13px 18px;font-weight:800;font-size:13px;display:inline-flex;align-items:center;gap:10px;transition:transform .15s,background .15s}
+.primary-btn:hover{background:#2b403a;transform:translateY(-1px)}
+.primary-btn:disabled{opacity:.6;cursor:wait;transform:none}
+.btn-arrow{font-size:17px;line-height:10px;color:var(--mint)}
+.form-actions{display:flex;align-items:center;justify-content:space-between;gap:15px;margin-top:20px}
+.form-hint{font-size:11px;color:var(--muted);max-width:210px}
+.preflight{display:none;background:#edf3e7;border:1px solid #d7e4ce;padding:15px 16px;border-radius:12px;margin-top:15px}
+.preflight.show{display:block}
+.preflight strong{font-size:12px}
+.preflight small{display:block;color:#5e6d62;font-size:10px;margin-top:3px}
+.fast-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin-top:9px}
+.fast-item{font-size:11px;color:#40534a;padding:8px 9px;border:1px solid #d8e4d1;background:#f8fbf3;border-radius:8px}
+.right-col{display:grid;gap:20px}
+.status-card{background:var(--dark);color:#f4f2eb;border-radius:var(--radius);padding:21px 22px;position:relative;overflow:hidden}
+.status-card:after{content:"";position:absolute;width:170px;height:170px;border:1px solid #ffffff12;border-radius:50%;right:-58px;top:-85px;box-shadow:0 0 0 20px #ffffff05,0 0 0 40px #ffffff04}
+.status-head{display:flex;align-items:center;justify-content:space-between;gap:12px}
+.status-title{font-size:10px;letter-spacing:.14em;text-transform:uppercase;color:#aeb9b1;font-weight:850}
+.status-word{font:22px Georgia,serif}
+.status-detail{font-size:11px;color:#b7c2bb;margin-top:8px;max-width:300px}
+.status-meta{border-top:1px solid #ffffff20;margin-top:16px;padding-top:13px;display:flex;justify-content:space-between;gap:12px;font-size:10px;color:#aeb9b1}
+.status-meta strong{display:block;font-size:12px;color:#f3f3eb;margin-top:2px}
+.flow{display:flex;gap:0;margin-top:18px}
+.flow-step{flex:1;min-width:0;position:relative}
+.flow-step:not(:last-child):after{content:"";height:1px;background:#42514c;position:absolute;left:19px;right:0;top:8px}
+.flow-dot{width:17px;height:17px;border:1px solid #68786f;border-radius:50%;background:var(--dark);position:relative;z-index:1}
+.flow-step.done .flow-dot{background:var(--mint);border-color:var(--mint)}
+.flow-step.active .flow-dot{border-color:var(--mint);box-shadow:0 0 0 4px #b9f18b20}
+.flow-step span{display:block;font-size:9px;color:#b3bdb5;margin-top:7px;white-space:nowrap}
+.preflight-mini{background:#e8eee2;border:1px solid #d8e1d2;border-radius:var(--radius);padding:18px 20px}
+.preflight-mini h3{font-size:13px;margin:0}
+.preflight-mini p{font-size:11px;color:#67716b;margin:4px 0 0}
+.empty-check{padding:16px 0;color:#79817d;font-size:11px}
+.check-row{display:flex;justify-content:space-between;gap:12px;border-top:1px solid #d8e1d2;padding:9px 0;font-size:11px}
+.check-row strong{font-weight:850}
+.check-row span{color:#53665a;text-align:right}
+.debate-panel{margin-top:20px}
+.debate-toolbar{display:flex;align-items:center;gap:9px}
+.counter{font-size:10px;padding:5px 8px;border-radius:999px;background:#eeeee8;color:#646e67;font-weight:800}
+.live-tag{font-size:10px;padding:5px 8px;border-radius:999px;background:#ecf2e5;color:#517456;font-weight:850;text-transform:uppercase;letter-spacing:.06em}
+.panel-body{padding:20px 24px 23px}
+.event-list{display:grid;gap:10px}
+#eventEmpty[hidden]{display:none}.event-empty{min-height:155px;display:grid;place-items:center;text-align:center;color:#748079;font-size:12px}
+.event-empty b{display:block;font-family:Georgia,serif;color:#384541;font-size:20px;font-weight:500;margin-bottom:4px}
+.agent-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+.agent-card{border:1px solid #e3e2da;border-radius:13px;background:#fff;padding:14px 15px;min-height:118px;animation:fade .3s ease both}
+@keyframes fade{from{opacity:.2;transform:translateY(5px)}to{opacity:1;transform:translateY(0)}}
+.agent-top{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:10px}
+.agent-name{display:flex;align-items:center;gap:8px;font-size:12px;font-weight:850;text-transform:capitalize}
+.agent-icon{width:25px;height:25px;border-radius:8px;background:#edf1e6;display:grid;place-items:center;color:#5b7862;font-size:12px;font-weight:850}
+.role-state{font-size:9px;color:#737e77;font-weight:800;text-transform:uppercase;letter-spacing:.08em}
+.agent-copy{font-size:12px;color:#4f5c55;line-height:1.55;white-space:pre-wrap}
+.event-card{border:1px solid #e3e2da;border-radius:12px;background:#fff;padding:13px 15px}
+.event-card.rebuttal{border-left:3px solid #c48260}
+.event-card.error{border-left:3px solid #d16f54;background:#fff8f4}
+.event-kicker{font-size:9px;text-transform:uppercase;letter-spacing:.1em;font-weight:850;color:#778079}
+.event-copy{font-size:12px;color:#47534c;margin:6px 0 0;white-space:pre-wrap}
+.event-card details{margin-top:9px}
+.event-card summary{font-size:10px;color:#65716a;cursor:pointer}
+.event-card pre{white-space:pre-wrap;word-break:break-word;font-size:10px;color:#66726b;background:#f5f5ef;padding:9px;border-radius:8px;max-height:240px;overflow:auto}
+.verdict-card{display:none;background:var(--dark);color:#f4f2eb;padding:23px;border-radius:15px;margin-top:14px}
+.verdict-card.show{display:block;animation:fade .35s ease both}
+.verdict-top{display:flex;justify-content:space-between;gap:15px;align-items:center}
+.verdict-kicker{font-size:9px;letter-spacing:.16em;text-transform:uppercase;color:#b1c0b6;font-weight:850}
+.verdict-label{display:inline-flex;border:1px solid #b9f18b50;color:var(--mint);border-radius:999px;padding:5px 9px;font-size:9px;font-weight:850;text-transform:uppercase;letter-spacing:.06em}
+.verdict-title{font:clamp(22px,3vw,34px)/1.1 Georgia,serif;letter-spacing:-.035em;margin:13px 0 10px}
+.verdict-rationale{font-size:13px;line-height:1.7;color:#d1d8d0;margin:0;white-space:pre-wrap}
+.verdict-extras{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:16px}
+.extra{border-top:1px solid #ffffff25;padding-top:10px}
+.extra h4{font-size:9px;text-transform:uppercase;letter-spacing:.12em;color:#aebcb2;margin:0 0 7px}
+.extra ul{margin:0;padding-left:17px;color:#e1e5dc;font-size:11px}
+.action-list{display:grid;gap:9px}
+.action-card{padding:15px;border:1px solid #dfdfd6;border-radius:12px;background:#fff}
+.action-top{display:flex;align-items:start;justify-content:space-between;gap:12px}
+.action-description{font-size:12px;font-weight:750;line-height:1.5}
+.action-state{font-size:9px;letter-spacing:.08em;text-transform:uppercase;background:#efefe9;border-radius:999px;padding:5px 7px;white-space:nowrap;color:#68726c;font-weight:850}
+.action-state.task_created{background:#e9f2e5;color:#527552}
+.action-evidence{font-size:10px;color:#758079;margin:8px 0 12px}
+.action-bottom{display:flex;justify-content:space-between;align-items:center;gap:12px}
+.owner{font-size:10px;color:#79837c}
+.approve-btn{border:1px solid #293b35;background:#fff;color:#20332c;border-radius:8px;padding:7px 10px;font-size:10px;font-weight:850}
+.approve-btn:hover{background:#eef4e9}
+.approve-btn:disabled{opacity:.55;cursor:not-allowed}
+.task-id{font:10px ui-monospace,monospace;color:#53615a;word-break:break-all}
+.tasks-empty{font-size:11px;color:#7b847e;padding:15px 0}
+.footer{padding-top:24px;margin-top:24px;border-top:1px solid var(--line);display:flex;justify-content:space-between;gap:20px;color:#828a85;font-size:10px}
+.toast{position:fixed;bottom:20px;right:20px;z-index:20;background:#24332f;color:white;padding:12px 16px;border-radius:11px;box-shadow:0 12px 30px #0002;font-size:12px;max-width:min(400px,calc(100vw - 40px));display:none}
+.toast.show{display:block;animation:fade .2s ease}
+.auth-drawer{display:none;position:fixed;inset:0;background:#15211f80;z-index:30;place-items:center;padding:20px}
+.auth-drawer.open{display:grid}
+.auth-box{width:min(420px,100%);background:var(--paper);border-radius:18px;padding:24px;box-shadow:0 20px 70px #0003}
+.auth-box h2{font:25px Georgia,serif;margin:0 0 6px}
+.auth-box p{font-size:12px;color:#65706a;margin:0 0 15px}
+.auth-actions{display:flex;justify-content:flex-end;gap:8px;margin-top:12px}
+.small-btn{border:1px solid var(--line);border-radius:9px;padding:8px 12px;background:transparent;font-size:11px;font-weight:800}
+@media(max-width:900px){.layout{grid-template-columns:1fr}.right-col{grid-template-columns:1fr 1fr}.status-card{grid-column:1/-1}.hero{grid-template-columns:1fr 220px}}
+@media(max-width:640px){.topbar{height:58px}.shell{padding-top:23px}.hero{grid-template-columns:1fr;gap:17px;padding-top:16px}.hero-note{max-width:450px}.right-col{grid-template-columns:1fr}.status-card{grid-column:auto}.panel-head,.panel-content,.panel-body{padding-left:16px;padding-right:16px}.agent-grid{grid-template-columns:1fr}.verdict-extras{grid-template-columns:1fr}.form-actions{align-items:flex-start;flex-direction:column}.form-hint{max-width:none}.footer{flex-direction:column;gap:6px}}
+@media(prefers-reduced-motion:reduce){*,*:before,*:after{scroll-behavior:auto!important;animation-duration:.01ms!important;transition-duration:.01ms!important}}
+</style>
+</head>
+<body>
+<header class="topbar">
+  <div class="brand"><span class="mark">S.</span><span>SECOND OPINION</span></div>
+  <div class="top-right">
+    <span class="state-pill"><i id="healthDot" class="dot"></i><span id="healthText">Connecting</span></span>
+    <button class="ghost-btn" id="accessBtn" type="button">API access</button>
+  </div>
+</header>
+<main class="shell">
+  <section class="hero">
+    <div>
+      <div class="eyebrow">Decision assurance / Multi-agent review</div>
+      <h1>One decision.<br><em>Several independent minds.</em></h1>
+      <p class="hero-copy">Put a consequential choice under adversarial review. The panel checks supplied evidence, challenges assumptions, and returns a verdict you can audit.</p>
+    </div>
+    <aside class="hero-note"><strong>How the panel works</strong>Independent arguments → rebuttals → deterministic checks → judge's verdict. Any investigation task waits for your approval.</aside>
+  </section>
+  <div class="layout">
+    <section class="panel" aria-labelledby="caseTitle">
+      <div class="panel-head">
+        <div><h2 id="caseTitle">Set up a decision review</h2><p>Supply the question and the documents the panel should examine.</p></div>
+        <span class="counter">PRIVATE CASE INPUT</span>
+      </div>
+      <div class="panel-content">
+        <p class="section-label">Decision to assess</p>
+        <textarea id="question" aria-label="Decision to assess" maxlength="10000" placeholder="What decision needs an independent review?">Should we proceed with this acquisition immediately?</textarea>
+        <div class="case-toolbar"><p class="section-label">Evidence supplied</p><button id="loadExample" class="text-btn" type="button">Load acquisition example ↗</button></div>
+        <div id="documents" class="documents"></div>
+        <button id="addDocument" class="text-btn" type="button">+ Add another document</button>
+        <div id="preflight" class="preflight" aria-live="polite"></div>
+        <div class="form-actions">
+          <button id="run" class="primary-btn" type="button"><span class="btn-arrow">↗</span><span>Convene the review panel</span></button>
+          <div class="form-hint">The quick arithmetic check is instant. Live AI findings are clearly separated from offline demonstration output.</div>
+        </div>
+      </div>
+    </section>
+    <aside class="right-col">
+      <section class="status-card" aria-live="polite">
+        <div class="status-head"><span class="status-title">Review status</span><span id="statusWord" class="status-word">Ready</span></div>
+        <div id="statusDetail" class="status-detail">Add the facts and source documents, then start an independent review.</div>
+        <div class="flow" aria-label="Review steps">
+          <div class="flow-step" data-step="1"><i class="flow-dot"></i><span>Inspect</span></div>
+          <div class="flow-step" data-step="2"><i class="flow-dot"></i><span>Challenge</span></div>
+          <div class="flow-step" data-step="3"><i class="flow-dot"></i><span>Verify</span></div>
+          <div class="flow-step" data-step="4"><i class="flow-dot"></i><span>Adjudicate</span></div>
+        </div>
+        <div class="status-meta"><div>CASE ID<strong id="caseId">—</strong></div><div>MODE<strong id="modeLabel">Checking…</strong></div></div>
+      </section>
+      <section class="preflight-mini" aria-live="polite">
+        <h3>Deterministic preflight</h3><p>Arithmetic from explicitly labelled figures. This is not an AI verdict.</p>
+        <div id="checks"><div class="empty-check">Numbers will appear here when both documents are present.</div></div>
+      </section>
+    </aside>
+  </div>
+  <section class="panel debate-panel" id="debatePanel">
+    <div class="panel-head">
+      <div><h2>Live debate</h2><p>Every panel contribution and verified finding appears here.</p></div>
+      <div class="debate-toolbar"><span id="liveTag" class="live-tag">Standing by</span><span id="eventCount" class="counter">0 EVENTS</span></div>
+    </div>
+    <div class="panel-body">
+      <div id="events" class="event-list">
+        <div id="eventEmpty" class="event-empty"><div><b>The panel hasn't convened yet</b>Start a review to see the independent arguments unfold.</div></div>
+      </div>
+      <section id="verdict" class="verdict-card" aria-live="polite"></section>
+    </div>
+  </section>
+  <section class="panel debate-panel" id="tasksPanel">
+    <div class="panel-head">
+      <div><h2>Investigation tasks</h2><p>Proposed follow-up stays pending until you approve it.</p></div>
+      <button id="refreshTasks" class="ghost-btn" type="button" disabled>Refresh status</button>
+    </div>
+    <div class="panel-body"><div id="actions" class="action-list"><div class="tasks-empty">No proposed tasks yet.</div></div></div>
+  </section>
+  <footer class="footer"><span>Second Opinion / Evidence before confidence.</span><span id="footerMode">Offline demo and live inference are labelled separately.</span><button id="downloadReport" class="text-btn" type="button" hidden>Download decision report ↓</button></footer>
+</main>
+<div id="toast" class="toast" role="status" aria-live="polite"></div>
+<div id="authDrawer" class="auth-drawer" role="dialog" aria-modal="true" aria-labelledby="authTitle">
+  <div class="auth-box">
+    <h2 id="authTitle">Connect to the protected API</h2>
+    <p>If this deployment requires an API access token, enter it here. It stays in memory for this page only and is sent only to this app.</p>
+    <label class="field-label" for="apiToken">API access token</label>
+    <input id="apiToken" type="password" autocomplete="off" placeholder="Bearer token">
+    <div class="auth-actions"><button id="closeAuth" class="small-btn" type="button">Cancel</button><button id="saveAuth" class="primary-btn" type="button">Use token</button></div>
+  </div>
+</div>
+<script>
+(function(){
+"use strict";
+const $=id=>document.getElementById(id);
+const state={token:"",mode:"unknown",caseId:null,stream:null,events:0,docs:0,reportAvailable:false,started:false};
+const roleNames={advocate:"Advocate",skeptic:"Skeptic",researcher:"Researcher",analyst:"Financial analyst",judge:"Independent judge"};
+const roleMarks={advocate:"A",skeptic:"S",researcher:"R",analyst:"F",judge:"J"};
+let toastTimer;
+function toast(message){$("toast").textContent=message;$("toast").classList.add("show");clearTimeout(toastTimer);toastTimer=setTimeout(()=>$("toast").classList.remove("show"),3800)}
+function apiHeaders(extra){const headers=Object.assign({},extra||{});if(state.token)headers.Authorization="Bearer "+state.token;return headers}
+async function api(path,options){
+ const opts=Object.assign({method:"GET"},options||{});
+ opts.headers=apiHeaders(Object.assign({"Content-Type":"application/json"},opts.headers||{}));
+ const response=await fetch(path,opts);
+ if(!response.ok){let message="Request failed ("+response.status+")";try{const body=await response.json();message=body.detail||message}catch(_){}if(response.status===401||response.status===503){$("authDrawer").classList.add("open")}throw new Error(message)}
+ const type=response.headers.get("content-type")||"";
+ return type.includes("application/json")?response.json():response.text()
+}
+function setMode(health){
+ state.mode=health.mode;
+ $("healthDot").className="dot "+(health.mode==="live"?"live":"offline");
+ $("healthText").textContent=health.mode==="live"?"Live inference":"Offline demo";
+ $("modeLabel").textContent=health.mode==="live"?"Live models":"Scripted demo";
+ $("footerMode").textContent=health.mode==="live"?"Live model inference configured. Verify important claims against source records.":"Offline demonstration: scripted agent roles, real deterministic checks, no AI inference.";
+}
+async function checkHealth(){try{const h=await fetch("/health").then(r=>{if(!r.ok)throw Error("health");return r.json()});setMode(h)}catch(_){state.mode="unavailable";$("healthDot").className="dot";$("healthText").textContent="Service unavailable";$("modeLabel").textContent="Unavailable";$("statusDetail").textContent="Could not reach the backend. Check that the app service is running."}}
+function addDocument(title,text){
+ if(state.docs>=10){toast("A case can include up to 10 documents.");return}
+ state.docs++;
+ const n=state.docs,card=document.createElement("article");card.className="doc-card";card.dataset.doc=n;
+ const top=document.createElement("div");top.className="doc-top";
+ const index=document.createElement("span");index.className="doc-index";index.textContent=String(n).padStart(2,"0");
+ const name=document.createElement("input");name.type="text";name.className="doc-title";name.maxLength=80;name.placeholder="Document name";name.value=title||"Supporting document";name.setAttribute("aria-label","Document "+n+" name");
+ const remove=document.createElement("button");remove.className="doc-remove";remove.type="button";remove.textContent="×";remove.setAttribute("aria-label","Remove document");remove.onclick=()=>{card.remove();state.docs--;renumberDocs();preflight()};
+ const body=document.createElement("textarea");body.className="doc-text";body.maxLength=50000;body.placeholder="Paste a report, statement, contract clause or source excerpt.";body.value=text||"";body.setAttribute("aria-label","Document "+n+" text");body.addEventListener("input",preflight);
+ top.append(index,name,remove);card.append(top,body);$("documents").append(card);renumberDocs()
+}
+function renumberDocs(){document.querySelectorAll(".doc-card").forEach((card,i)=>{card.querySelector(".doc-index").textContent=String(i+1).padStart(2,"0");card.querySelector(".doc-title").setAttribute("aria-label","Document "+(i+1)+" name");card.querySelector(".doc-text").setAttribute("aria-label","Document "+(i+1)+" text")})}
+function getDocuments(){return Array.from(document.querySelectorAll(".doc-card")).map((card,i)=>({id:slug(card.querySelector(".doc-title").value,i),text:card.querySelector(".doc-text").value.trim()})).filter(d=>d.text)}
+function slug(value,index){const out=(value||"document-"+(index+1)).toLowerCase().replace(/[^a-z0-9]+/g,"_").replace(/^_|_$/g,"").slice(0,50);return out||"document_"+(index+1)}
+function parseAmount(text,metric){
+ const rx=new RegExp("\\b"+metric+"\\b[^£$€\\n]{0,55}(?:£|GBP\\s*)\\s*([0-9][0-9,]*(?:\\.[0-9]+)?)\\s*(billion|million|thousand|bn|m|k)?","i");
+ const m=text.match(rx);if(!m)return null;
+ const scale={"":1,billion:1e9,bn:1e9,million:1e6,m:1e6,thousand:1e3,k:1}[String(m[2]||"").toLowerCase()];
+ return Number(m[1].replace(/,/g,""))*scale
+}
+function formatGBP(value){return "£"+new Intl.NumberFormat("en-GB",{maximumFractionDigits:0}).format(value)}
+function preflight(){
+ const docs=getDocuments(),observations={revenue:[],profit:[]};
+ docs.forEach(d=>["revenue","profit"].forEach(metric=>{const value=parseAmount(d.text,metric);if(value!==null)observations[metric].push({id:d.id,name:d.id.replaceAll("_"," "),value})}));
+ const findings=[];
+ Object.keys(observations).forEach(metric=>{const rows=observations[metric];if(rows.length>1){const vals=rows.map(x=>x.value);if(new Set(vals).size>1)findings.push({label:metric[0].toUpperCase()+metric.slice(1)+" discrepancy",text:rows[0].name+" "+formatGBP(vals[0])+" vs "+rows[1].name+" "+formatGBP(vals[1])+" · gap "+formatGBP(Math.abs(vals[0]-vals[1]))})}});
+ const margins=[];
+ docs.forEach(d=>{const revenue=parseAmount(d.text,"revenue"),profit=parseAmount(d.text,"profit");if(revenue&&profit)margins.push({name:d.id.replaceAll("_"," "),value:profit/revenue*100})});
+ const host=$("checks");host.replaceChildren();
+ findings.forEach(f=>host.append(makeCheck(f.label,f.text)));
+ margins.forEach(m=>host.append(makeCheck(m.name+" margin",m.value.toFixed(2)+"%")));
+ if(!findings.length&&!margins.length){const p=document.createElement("div");p.className="empty-check";p.textContent="Numbers will appear here when labelled revenue and profit figures are present in at least two documents.";host.append(p)}
+ const panel=$("preflight");panel.classList.toggle("show",findings.length>0||margins.length>0);
+ if(panel.classList.contains("show")){panel.replaceChildren();const strong=document.createElement("strong");strong.textContent="Instant arithmetic preflight";const small=document.createElement("small");small.textContent="Calculated in your browser from the supplied figures. Not an AI finding or a substitute for matching reporting periods and definitions.";const grid=document.createElement("div");grid.className="fast-grid";[...findings,...margins.map(m=>({label:m.name+" margin",text:m.value.toFixed(2)+"%"}))].forEach(f=>{const x=document.createElement("div");x.className="fast-item";x.textContent=f.label+": "+f.text;grid.append(x)});panel.append(strong,small,grid)}
+}
+function makeCheck(label,value){const row=document.createElement("div");row.className="check-row";const l=document.createElement("strong"),v=document.createElement("span");l.textContent=label;v.textContent=value;row.append(l,v);return row}
+function setStatus(word,detail,step){
+ $("statusWord").textContent=word;$("statusDetail").textContent=detail;
+ document.querySelectorAll(".flow-step").forEach(node=>{const n=Number(node.dataset.step);node.classList.toggle("done",n<step);node.classList.toggle("active",n===step)})
+}
+function renderAgent(data,kind){
+ const role=data.agent||"panel",card=document.createElement("article");card.className="agent-card"+(kind==="rebuttal"?" event-card rebuttal":"");
+ const top=document.createElement("div");top.className="agent-top";
+ const name=document.createElement("div");name.className="agent-name";
+ const icon=document.createElement("span");icon.className="agent-icon";icon.textContent=roleMarks[role]||role.charAt(0).toUpperCase();
+ const label=document.createElement("span");label.textContent=roleNames[role]||role;
+ name.append(icon,label);
+ const badge=document.createElement("span");badge.className="role-state";badge.textContent=kind==="rebuttal"?"Rebuttal":"Independent argument";top.append(name,badge);
+ const copy=document.createElement("div");copy.className="agent-copy";
+ copy.textContent=data.argument||data.rebuttal||data.position||data.summary||data.message||"Analysis received.";
+ card.append(top,copy);
+ const points=[];
+ if(Array.isArray(data.missing_information)&&data.missing_information.length)points.push("Missing: "+data.missing_information.join("; "));
+ if(Array.isArray(data.claims)&&data.claims.length)points.push(data.claims.length+" claim"+(data.claims.length===1?"":"s")+" submitted for evidence check");
+ if(points.length){const note=document.createElement("div");note.className="helper";note.textContent=points.join(" · ");card.append(note)}
+ const details=document.createElement("details"),summary=document.createElement("summary"),pre=document.createElement("pre");summary.textContent="View structured output";pre.textContent=JSON.stringify(data,null,2);details.append(summary,pre);card.append(details);
+ $("eventEmpty").hidden=true;
+ if(kind==="rebuttal"){card.className="event-card rebuttal";const kicker=document.createElement("div");kicker.className="event-kicker";kicker.textContent=(roleNames[role]||role)+" / rebuttal";card.prepend(kicker);card.querySelector(".agent-top").remove()}
+ const grid=$("events").querySelector(".agent-grid")||createAgentGrid();
+ grid.append(card)
+}
+function createAgentGrid(){const grid=document.createElement("div");grid.className="agent-grid";$("events").append(grid);return grid}
+function addEvent(kind,data){
+ state.events++;$("eventCount").textContent=state.events+" EVENT"+(state.events===1?"":"S");
+ if(kind==="agent_argument"||kind==="rebuttal"){renderAgent(data,kind);if(kind==="agent_argument")setStatus("Challenge","Independent agents are forming separate arguments.",2);return}
+ const card=document.createElement("article");card.className="event-card"+(kind==="error"?" error":"");
+ const kicker=document.createElement("div");kicker.className="event-kicker";kicker.textContent=kind.replaceAll("_"," ");
+ const copy=document.createElement("div");copy.className="event-copy";
+ if(kind==="evidence_verified"){
+  const list=data.evidence||[],nums=data.numeric_findings||[];
+  copy.textContent=list.length+" quotation checks · "+nums.length+" numerical discrepancy finding"+(nums.length===1?"":"s")+". Quote matching confirms the wording appears in a document; it does not prove the claim is true.";
+  setStatus("Verification","The system is matching quotations and checking figures across documents.",3);
+  if(nums.length)renderFindings(nums);
+  const det=document.createElement("details"),sum=document.createElement("summary"),pre=document.createElement("pre");sum.textContent="View evidence and arithmetic";pre.textContent=JSON.stringify(data,null,2);det.append(sum,pre);card.append(kicker,copy,det)
+ }else if(kind==="verdict"){
+  renderVerdict(data);setStatus("Adjudicated","The independent judge has returned a verdict.",5);$("liveTag").textContent="Verdict ready";return
+ }else if(kind==="case_started"){
+  copy.textContent="The review is underway. Each agent receives the same question and source material.";setStatus("Inspecting","The panel is reading the supplied material.",1);card.append(kicker,copy)
+ }else if(kind==="error"){
+  copy.textContent=(data.agent?((roleNames[data.agent]||data.agent)+": "):"")+String(data.message||"A panel step failed.")+(data.type?" ("+data.type+")":"");card.append(kicker,copy)
+ }else if(kind==="action_proposed"||kind==="action_completed"){
+  copy.textContent=(data.description||"Investigation task")+" — "+(data.status||"proposed");card.append(kicker,copy);loadActions(state.caseId)
+ }else{
+  copy.textContent=data.message||"Review event received.";const det=document.createElement("details"),sum=document.createElement("summary"),pre=document.createElement("pre");sum.textContent="View event details";pre.textContent=JSON.stringify(data,null,2);det.append(sum,pre);card.append(kicker,copy,det)
+ }
+ $("events").append(card)
+}
+function renderFindings(findings){
+ if(!findings.length)return;
+ const host=$("checks");if(host.querySelector(".empty-check"))host.replaceChildren();
+ findings.forEach(f=>{const observations=f.observations||[],text=observations.map(o=>o.document_id+": "+formatGBP(Number(o.amount))).join(" vs ");host.append(makeCheck(f.metric+" · "+(f.currency||""),text||f.status||"Review"))})
+}
+function renderVerdict(data){
+ const box=$("verdict");box.replaceChildren();box.classList.add("show");
+ const top=document.createElement("div");top.className="verdict-top";
+ const kicker=document.createElement("span");kicker.className="verdict-kicker";kicker.textContent="Independent adjudication";
+ const label=document.createElement("span");label.className="verdict-label";label.textContent=data.judge_status==="failed"?"Deterministic fallback":(data.mode==="offline_demo"?"Offline demonstration":"Live judge");top.append(kicker,label);
+ const title=document.createElement("h3");title.className="verdict-title";title.textContent=data.verdict||data.recommendation||"Review complete";
+ const rationale=document.createElement("p");rationale.className="verdict-rationale";rationale.textContent=data.rationale||data.argument||"No rationale was returned.";
+ box.append(top,title,rationale);
+ const extras=document.createElement("div");extras.className="verdict-extras";
+ [["Dissent",data.dissent],["Unknowns",data.unknowns]].forEach(([name,value])=>{const section=document.createElement("div");section.className="extra";const h=document.createElement("h4");h.textContent=name;section.append(h);if(Array.isArray(value)&&value.length){const ul=document.createElement("ul");value.forEach(item=>{const li=document.createElement("li");li.textContent=typeof item==="string"?item:JSON.stringify(item);ul.append(li)});section.append(ul)}else{const p=document.createElement("div");p.className="helper";p.style.color="#b7c2bb";p.textContent=(typeof value==="string"&&value.trim())?value:"None reported";section.append(p)}extras.append(section)});
+ box.append(extras);
+ if(data.agent_failures&&data.agent_failures.length){const p=document.createElement("p");p.className="verdict-rationale";p.style.marginTop="15px";p.textContent="Some panel roles did not complete: "+data.agent_failures.map(x=>(x.agent||"agent")+" / "+(x.phase||"review")).join(", ");box.append(p)}
+}
+async function loadActions(caseId){
+ if(!caseId)return;const box=$("actions");box.replaceChildren();
+ try{const items=await api("/api/cases/"+caseId+"/actions");if(!items.length){const empty=document.createElement("div");empty.className="tasks-empty";empty.textContent="No investigation task was proposed.";box.append(empty);return}
+ items.forEach(item=>{const card=document.createElement("article");card.className="action-card";const top=document.createElement("div");top.className="action-top";const desc=document.createElement("div");desc.className="action-description";desc.textContent=item.description;const status=document.createElement("span");status.className="action-state "+item.status;status.textContent=item.status==="task_created"?"Task created":"Awaiting approval";top.append(desc,status);card.append(top);
+ const ids=item.evidence_ids||[];const evidence=document.createElement("div");evidence.className="action-evidence";evidence.textContent=ids.length?"Evidence: "+ids.join(", "):"No linked evidence";card.append(evidence);
+ const bottom=document.createElement("div");bottom.className="action-bottom";const owner=document.createElement("span");owner.className="owner";owner.textContent="Owner: "+(item.owner||"unassigned");const btn=document.createElement("button");btn.className="approve-btn";btn.type="button";btn.textContent=item.status==="proposed"?"Approve internal task":"Approved";btn.disabled=item.status!=="proposed";btn.onclick=()=>approveTask(item,btn,status);bottom.append(owner,btn);card.append(bottom);
+ if(item.status==="task_created"){const id=document.createElement("div");id.className="task-id";id.style.marginTop="10px";id.textContent="Task ID · "+item.id;card.append(id)}
+ box.append(card)})
+ }catch(e){const empty=document.createElement("div");empty.className="tasks-empty";empty.textContent="Could not load tasks: "+e.message;box.append(empty)}
+}
+async function approveTask(item,button,status){
+ button.disabled=true;button.textContent="Approving…";
+ try{const result=await api("/api/cases/"+state.caseId+"/actions/"+item.id+"/approve",{method:"POST"});status.textContent=result.status==="task_created"?"Task created":"Awaiting approval";toast(result.newly_approved?"Investigation task created · "+result.id:"This task was already approved · "+result.id);await loadActions(state.caseId)}
+ catch(e){button.disabled=false;button.textContent="Approve internal task";toast(e.message)}
+}
+function parseSseBlock(block){
+ let event="message",data=[];
+ block.split(/\r?\n/).forEach(line=>{if(line.startsWith("event:"))event=line.slice(6).trim();else if(line.startsWith("data:"))data.push(line.slice(5).trim())});
+ if(event==="message"||!data.length)return null;
+ try{return{event:event,data:JSON.parse(data.join("\n"))}}catch(_){return{event:event,data:{message:data.join("\n")}}}
+}
+async function followStream(caseId){
+ const res=await fetch("/api/cases/"+caseId+"/stream",{headers:apiHeaders({"Accept":"text/event-stream"})});
+ if(!res.ok){if(res.status===401||res.status===503)$("authDrawer").classList.add("open");throw Error("Stream connection failed ("+res.status+")")}
+ const reader=res.body.getReader(),decoder=new TextDecoder();let buffer="",finished=false;
+ while(!finished){const chunk=await reader.read();if(chunk.done)break;buffer+=decoder.decode(chunk.value,{stream:true});const blocks=buffer.split(/\r?\n\r?\n/);buffer=blocks.pop()||"";
+  for(const raw of blocks){const item=parseSseBlock(raw);if(!item)continue;addEvent(item.event,item.data);if(item.event==="done"){finished=true;break}}
+ }
+ if(buffer.trim()){const item=parseSseBlock(buffer);if(item)addEvent(item.event,item.data)}
+}
+function clearRun(){
+ state.started=false;$("run").disabled=false;$("run").innerHTML='<span class="btn-arrow">↗</span><span>Convene the review panel</span>';
+ $("liveTag").textContent="Review complete";$("refreshTasks").disabled=!state.caseId;$("downloadReport").hidden=!state.reportAvailable;
+}
+async function runCase(){
+ if(state.started)return;
+ const question=$("question").value.trim(),documents=getDocuments();
+ if(!question){toast("Enter the decision you want reviewed.");$("question").focus();return}
+ if(!documents.length){toast("Add at least one source document.");$("addDocument").focus();return}
+ state.started=true;state.events=0;state.caseId=null;state.reportAvailable=false;
+ $("events").replaceChildren();$("verdict").replaceChildren();$("verdict").classList.remove("show");$("eventCount").textContent="0 EVENTS";$("liveTag").textContent="Starting";$("downloadReport").hidden=true;$("refreshTasks").disabled=true;
+ $("run").disabled=true;$("run").innerHTML='<span class="btn-arrow">◌</span><span>Panel is convening…</span>';setStatus("Starting","Creating a review case and opening the live event stream.",1);
+ try{
+  const created=await api("/api/cases",{method:"POST",body:JSON.stringify({question:question,documents:documents})});state.caseId=created.id;$("caseId").textContent=created.id.slice(0,8).toUpperCase();
+  const started=await api("/api/cases/"+created.id+"/start",{method:"POST"});$("liveTag").textContent="Live review";
+  const streamPromise=followStream(created.id);
+  if(started.status==="completed"||started.status==="failed"){}
+  await streamPromise;
+  state.reportAvailable=true;await loadActions(created.id);
+  const verdict=await api("/api/cases/"+created.id+"/verdict").catch(()=>null);
+  if(verdict&&!$("verdict").classList.contains("show"))renderVerdict(verdict);
+  const failed=!verdict;
+  $("statusWord").textContent=failed?"Review needs attention":"Complete";
+  $("statusDetail").textContent=failed?"The panel did not return a final verdict. Check the event log and retry when ready.":"The judge's result and evidence record are available below.";
+  clearFlow(failed?3:5);$("liveTag").textContent=failed?"Review incomplete":"Decision ready";
+ }catch(e){$("liveTag").textContent="Connection error";$("statusWord").textContent="Stopped";$("statusDetail").textContent=e.message;toast(e.message)}
+ finally{clearRun()}
+}
+function clearFlow(step){document.querySelectorAll(".flow-step").forEach(node=>{const n=Number(node.dataset.step);node.classList.toggle("done",n<step);node.classList.toggle("active",n===step)})}
+async function downloadReport(){
+ if(!state.caseId)return;
+ try{const text=await api("/api/cases/"+state.caseId+"/report");const blob=new Blob([text],{type:"text/markdown;charset=utf-8"}),url=URL.createObjectURL(blob),a=document.createElement("a");a.href=url;a.download="second-opinion-"+state.caseId.slice(0,8)+".md";document.body.append(a);a.click();a.remove();URL.revokeObjectURL(url)}
+ catch(e){toast("Report unavailable: "+e.message)}
+}
+function useExample(){
+ $("question").value="Should we proceed with this acquisition immediately?";
+ $("documents").replaceChildren();state.docs=0;
+ addDocument("Management report","Annual revenue: £10 million. Annual profit: £2 million. Management recommends proceeding immediately.");
+ addDocument("Audited financial statement","Annual revenue: £7 million. Annual profit: £800,000.");
+ addDocument("Acquisition proposal","Purchase price: £10 million. The proposal recommends immediate approval. Reporting periods and accounting definitions have not been provided.");
+ preflight();toast("Fictional acquisition example loaded.")
+}
+$("loadExample").addEventListener("click",useExample);
+$("addDocument").addEventListener("click",()=>addDocument("Supporting document",""));
+$("run").addEventListener("click",runCase);
+$("downloadReport").addEventListener("click",downloadReport);
+$("refreshTasks").addEventListener("click",()=>loadActions(state.caseId));
+$("accessBtn").addEventListener("click",()=>$("authDrawer").classList.add("open"));
+$("closeAuth").addEventListener("click",()=>$("authDrawer").classList.remove("open"));
+$("saveAuth").addEventListener("click",()=>{state.token=$("apiToken").value.trim();$("apiToken").value="";$("authDrawer").classList.remove("open");toast("Token held in memory for this page.");if(state.caseId)loadActions(state.caseId)});
+$("authDrawer").addEventListener("click",e=>{if(e.target===$("authDrawer"))$("authDrawer").classList.remove("open")});
+$("question").addEventListener("input",()=>{if($("question").value.length>10000)toast("Question is over the 10,000 character limit.")});
+$("documents").addEventListener("input",preflight);
+addDocument("Management report","");
+addDocument("Audited financial statement","");
+addDocument("Acquisition proposal","");
+checkHealth();preflight();
+})();
+</script>
+</body>
+</html>
