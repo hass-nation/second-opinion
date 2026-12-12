@@ -18,7 +18,7 @@ from uagents_core.identity import Identity
 from uagents_core.utils.messages import parse_envelope, send_message_to_agent
 
 from demo import demo_debate
-from engine import debate, ROLES
+from engine import debate, ROLES, inference_configured
 
 app = FastAPI(title="Second Opinion")
 app.add_middleware(CORSMiddleware, allow_origins=os.getenv("CORS_ORIGINS","http://localhost:5173").split(","), allow_methods=["*"], allow_headers=["*"])
@@ -80,7 +80,7 @@ def index():
     return FileResponse(Path(__file__).with_name("demo.html"))
 
 def offline():
-    return not (os.getenv("NEBIUS_API_KEY") and os.getenv("NEBIUS_MODEL"))
+    return not inference_configured()
 
 @app.get("/health")
 def health():
@@ -259,7 +259,7 @@ async def process_acp_message(sender, text):
                 await send_acp_reply(sender,"Second Opinion's ACP identity is not configured yet. The Agentverse deployment must set AGENT_SEED_PHRASE.")
                 return
             if offline():
-                await send_acp_reply(sender,"Second Opinion is reachable, but live Nebius inference is not configured. I did not substitute the offline scripted demo. Configure NEBIUS_API_KEY and NEBIUS_MODEL, then resend your case.")
+                await send_acp_reply(sender,"Second Opinion is reachable, but live model inference is not configured. I did not substitute the offline scripted demo. Configure ASI_ONE_API_KEY (or an OpenAI-compatible LLM_API_KEY and LLM_BASE_URL), then resend your case.")
                 return
 
             documents=documents_from_chat(text)
