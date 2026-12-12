@@ -24,7 +24,7 @@ from uagents_core.utils.messages import parse_envelope, send_message_to_agent
 from uagents_core.utils.registration import register_chat_agent, RegistrationRequestCredentials
 
 from demo import demo_debate
-from engine import debate, ROLES, inference_configured, debate_timeout
+from engine import debate, ROLES, inference_configured, debate_timeout, inference_summary, infer
 from numeric import numeric_checks
 
 app = FastAPI(title="Second Opinion")
@@ -106,6 +106,25 @@ def register_with_agentverse():
 @app.on_event("startup")
 async def register_agentverse_agent():
     await asyncio.to_thread(register_with_agentverse)
+
+async def check_inference():
+    """One tiny live call so /acp/diagnostics shows whether the provider accepts our key and model."""
+    at=datetime.now(timezone.utc).isoformat(timespec="seconds")
+    if offline():
+        acp_diagnostics["inference_check"]={"status":"not_configured","at":at}
+        return
+    try:
+        await infer("judge","Reply with a JSON object {\"ok\": true}.",{"ping":True})
+        acp_diagnostics["inference_check"]={"status":"ok","at":at}
+    except Exception as exc:
+        acp_diagnostics["inference_check"]={"status":"failed","at":at,"error":(type(exc).__name__+": "+str(exc))[:600]}
+    print("Inference check:",json.dumps(acp_diagnostics["inference_check"]))
+
+@app.on_event("startup")
+async def startup_inference_check():
+    task=asyncio.create_task(check_inference())
+    tasks.add(task)
+    task.add_done_callback(tasks.discard)
 
 def connect():
     c = sqlite3.connect(DB, timeout=10)
@@ -217,6 +236,8 @@ def acp_diagnostics_view():
         "endpoint": AGENTVERSE_AGENT_ENDPOINT,
         "identity_configured": agent_identity is not None,
         "inference_configured": not offline(),
+        "inference": inference_summary(),
+        "inference_check": acp_diagnostics.get("inference_check"),
         "registration": acp_diagnostics["registration"],
         "recent_events": list(acp_diagnostics["events"]),
     }
@@ -252,7 +273,7 @@ async def run_case(case_id,payload):
             c.execute("UPDATE cases SET verdict=?,evidence=?,status='completed' WHERE id=?",(json.dumps(verdict),json.dumps(evidence),case_id))
     except Exception as exc:
         print("Debate failed for case",case_id,type(exc).__name__,exc)
-        acp_log("debate_failed",case_id=case_id,error=type(exc).__name__+": "+str(exc)[:300])
+        acp_log("debate_failed",case_id=case_id,error=type(exc).__name__+": "+str(exc)[:1500])
         await publish("error",{"message":"Debate failed","type":type(exc).__name__})
         with closing(connect()) as c,c:
             c.execute("UPDATE cases SET status='failed' WHERE id=?",(case_id,))
@@ -519,7 +540,8 @@ async def process_acp_message(sender, text, preliminary_sent=False):
             await run_case(case_id,payload)
             case=get_case(case_id)
             if case["status"] != "completed":
-                await send_acp_reply(sender,"The live debate failed before producing a verdict. No offline response was substituted; please retry shortly.")
+                reason=next((e.get("error","") for e in reversed(acp_diagnostics["events"]) if e.get("kind")=="debate_failed" and e.get("case_id")==case_id),"")
+                await send_acp_reply(sender,"The live debate failed before producing a verdict. No offline response was substituted; please retry shortly."+(" Reason: "+reason[:600] if reason else ""))
                 return
             result=json.loads(case["verdict"])
             proposals=[a for a in actions(case_id) if a["status"]=="proposed"]
