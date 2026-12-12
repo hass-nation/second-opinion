@@ -1,4 +1,5 @@
 import asyncio
+import contextvars
 import hmac
 import json
 import os
@@ -17,6 +18,7 @@ from decimal import Decimal
 from uagents_core.contrib.protocols.chat import ChatAcknowledgement, ChatMessage, TextContent
 from uagents_core.envelope import Envelope
 from uagents_core.identity import Identity
+from uagents_core.types import DeliveryStatus
 from uagents_core.utils.messages import parse_envelope, send_message_to_agent
 from uagents_core.utils.registration import register_chat_agent, RegistrationRequestCredentials
 
@@ -334,15 +336,28 @@ def documents_from_chat(text):
         if section:
             documents.append({"id":headings[match.group(1).lower()],"text":section})
     return documents[:10]
+# ASI:One threads a conversation by the envelope session ID. Replies must reuse the
+# incoming session, otherwise send_message_to_agent invents a new one and the reply
+# never appears in the user's chat. Set per request in /chat; copied into tasks.
+acp_session=contextvars.ContextVar("acp_session",default=None)
+
+def _deliver(destination, msg):
+    statuses=send_message_to_agent(
+        destination=destination,
+        msg=msg,
+        sender=agent_identity,
+        session_id=acp_session.get(),
+    )
+    if not isinstance(statuses,list) or not any(getattr(s,"status",None) in (DeliveryStatus.SENT,DeliveryStatus.DELIVERED) for s in statuses):
+        details=[getattr(s,"detail",str(s)) for s in statuses] if isinstance(statuses,list) else [str(statuses)]
+        raise RuntimeError("ACP delivery to "+destination+" failed: "+("; ".join(details) or "no endpoints resolved for destination"))
+    return statuses
+
 async def send_acp_reply(destination, text):
     if not agent_identity:
         return
-    await asyncio.to_thread(
-        send_message_to_agent,
-        destination=destination,
-        msg=ChatMessage([TextContent(text)]),
-        sender=agent_identity,
-    )
+    await asyncio.to_thread(_deliver,destination,ChatMessage([TextContent(text)]))
+
 async def send_acp_ack(destination, message):
     if not agent_identity:
         return
@@ -350,12 +365,7 @@ async def send_acp_ack(destination, message):
         timestamp=datetime.now(timezone.utc),
         acknowledged_msg_id=message.msg_id,
     )
-    await asyncio.to_thread(
-        send_message_to_agent,
-        destination=destination,
-        msg=acknowledgement,
-        sender=agent_identity,
-    )
+    await asyncio.to_thread(_deliver,destination,acknowledgement)
 
 def quick_financial_summary(documents):
     findings=numeric_checks(documents)
@@ -480,19 +490,30 @@ async def process_acp_message(sender, text, preliminary_sent=False):
 async def handle_acp_message(env: Envelope):
     if not agent_identity:
         raise HTTPException(503,"Agent identity is not configured")
+    acp_session.set(env.session)
     try:
-        message = parse_envelope(env, ChatMessage)
-        prompt = message.text().strip()
+        message = parse_envelope(env, {ChatMessage, ChatAcknowledgement})
     except Exception as exc:
         raise HTTPException(400,"Invalid Agent Chat Protocol message") from exc
-    if not prompt:
-        raise HTTPException(400,"Message text is required")
-    if len(prompt) > 10000:
-        raise HTTPException(413,"Message exceeds 10000 characters")
+    if isinstance(message, ChatAcknowledgement):
+        # ASI:One acknowledges our replies; nothing to do.
+        return {"status":"acknowledged"}
+    if not isinstance(message, ChatMessage):
+        raise HTTPException(400,"Invalid Agent Chat Protocol message")
+    prompt = message.text().strip()
     try:
-        await asyncio.wait_for(send_acp_ack(env.sender,message),timeout=5)
+        await asyncio.wait_for(send_acp_ack(env.sender,message),timeout=8)
     except Exception as exc:
-        print("ACP acknowledgement failed:", type(exc).__name__)
+        print("ACP acknowledgement failed:", type(exc).__name__, exc)
+    if not prompt:
+        # e.g. a start-session message with no text: acknowledge and wait for the case.
+        return {"status":"accepted"}
+    if len(prompt) > 10000:
+        try:
+            await send_acp_reply(env.sender,"Your message is over 10,000 characters. Please send a shorter case summary with the key figures and document excerpts.")
+        except Exception as exc:
+            print("ACP reply failed:", type(exc).__name__, exc)
+        return {"status":"rejected","reason":"message too long"}
 
     preliminary_sent=False
     if not re.match(r"^\s*(approve|status)\s+[0-9a-f-]{8,}\s*$",prompt,re.I):
@@ -501,7 +522,7 @@ async def handle_acp_message(env: Envelope):
             await asyncio.wait_for(send_acp_reply(env.sender,preliminary),timeout=5)
             preliminary_sent=True
         except Exception as exc:
-            print("ACP preliminary response failed:", type(exc).__name__)
+            print("ACP preliminary response failed:", type(exc).__name__, exc)
 
     task=asyncio.create_task(process_acp_message(env.sender,prompt,preliminary_sent))
     acp_tasks.add(task)
