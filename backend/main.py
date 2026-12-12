@@ -21,7 +21,7 @@ from uagents_core.utils.messages import parse_envelope, send_message_to_agent
 from uagents_core.utils.registration import register_chat_agent, RegistrationRequestCredentials
 
 from demo import demo_debate
-from engine import debate, ROLES, inference_configured
+from engine import debate, ROLES, inference_configured, debate_timeout
 from numeric import numeric_checks
 
 app = FastAPI(title="Second Opinion")
@@ -179,7 +179,7 @@ async def run_case(case_id,payload):
         else:
             verdict,evidence=await asyncio.wait_for(
                 debate(payload,publish),
-                timeout=15,
+                timeout=debate_timeout()+15,
             )
         known_ids={e.get("id") for e in evidence if isinstance(e,dict)}|{f.get("id") for f in verdict.get("numeric_findings",[]) if isinstance(f,dict)}
         with closing(connect()) as c,c:
@@ -281,6 +281,10 @@ def render_report(case_id,result,evidence_items,tasks):
          "## Verdict","",_text(result.get("verdict")),"","## Rationale","",_text(result.get("rationale")),"",
          "## Dissent","",_text(result.get("dissent")),"","## Unknowns","",_text(result.get("unknowns")),"",
          "## Deterministic numerical checks",""]
+    if result.get("judge_status")=="failed":
+        out[out.index("## Verdict")+1:out.index("## Verdict")+1]=["","> The judge model failed. This verdict is based on deterministic checks only and contains no AI adjudication."]
+    if result.get("agent_failures"):
+        out[out.index("## Deterministic numerical checks"):out.index("## Deterministic numerical checks")]=["## Agent failures","",_text([f["agent"]+" ("+f["phase"]+"): "+f["error"] for f in result["agent_failures"]]),""]
     findings=result.get("numeric_findings") or []
     if findings:
         out+=["| ID | Metric | Currency | Document | Quote | Amount |","|---|---|---|---|---|---|"]
@@ -446,6 +450,10 @@ async def process_acp_message(sender, text, preliminary_sent=False):
             lines=["Second Opinion — LIVE multi-agent review", "Case ID: "+case_id, "Verdict: "+str(result.get("verdict","Review complete")), "Rationale: "+str(result.get("rationale","No rationale returned."))]
             if result.get("dissent"):
                 lines.append("Dissent: "+str(result["dissent"]))
+            if result.get("judge_status")=="failed":
+                lines.append("Note: the judge model failed, so this verdict is based on deterministic checks only and contains no AI adjudication.")
+            if result.get("agent_failures"):
+                lines.append("Agents that failed or were skipped: "+", ".join(f["agent"]+" ("+f["phase"]+")" for f in result["agent_failures"]))
             if result.get("unknowns"):
                 lines.append("Unknowns: "+str(result["unknowns"]))
             findings=result.get("numeric_findings",[])

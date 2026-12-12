@@ -51,7 +51,7 @@ async def infer(role, instruction, payload):
     config = inference_config(role)
     if not config:
         raise RuntimeError("Live model inference is not configured")
-    timeout = min(float(os.getenv("LLM_TIMEOUT_SECONDS", "8")), 8.0)
+    timeout = max(1.0, min(float(os.getenv("LLM_TIMEOUT_SECONDS", "25")), 120.0))
     retries = max(1, min(int(os.getenv("LLM_MAX_ATTEMPTS", "1")), 2))
     request = {
         "model": config["model"],
@@ -86,11 +86,39 @@ async def infer(role, instruction, payload):
     raw = choices[0].get("message", {}).get("content")
     if not isinstance(raw, str) or not raw.strip():
         raise ValueError("Model response content was empty or not text")
-    raw = re.sub(r"^\s*\`\`\`(?:json)?\s*|\s*\`\`\`\s*$", "", raw)
-    result = json.loads(raw)
+    result = parse_json_object(raw)
     if not isinstance(result, dict):
         raise ValueError("Expected JSON object")
     return result
+
+def parse_json_object(raw):
+    """Parse a model's JSON object, tolerating code fences and surrounding prose."""
+    text = re.sub(r"^\s*```(?:json)?\s*|\s*```\s*$", "", raw.strip())
+    try:
+        return json.loads(text)
+    except ValueError:
+        start, end = text.find("{"), text.rfind("}")
+        if start == -1 or end <= start:
+            raise
+        return json.loads(text[start:end + 1])
+
+def debate_timeout():
+    return max(10.0, min(float(os.getenv("DEBATE_TIMEOUT_SECONDS", "75")), 300.0))
+
+def fallback_verdict(findings, failures):
+    """Explicitly labelled verdict used only when the judge model fails; no model opinion is invented."""
+    return {
+        "verdict": "Further evidence required (judge model unavailable)",
+        "rationale": ("The judge model did not return a usable verdict, so no AI adjudication is reported. "
+                      + ("Deterministic checks found potential monetary discrepancies that need reconciliation." if findings
+                         else "Deterministic checks found no cross-document monetary discrepancies; that alone does not support the decision.")),
+        "dissent": None,
+        "unknowns": ["Judge model adjudication", "Reporting periods and accounting definitions"],
+        "proposed_actions": [{"description": "Reconcile " + f["metric"] + " figures with original records", "evidence_ids": [f["id"]]} for f in findings]
+                            or [{"description": "Obtain independent supporting evidence", "evidence_ids": []}],
+        "judge_status": "failed",
+        "agent_failures": failures,
+    }
 
 def verify_claims(claims, documents):
     evidence = []
@@ -106,25 +134,63 @@ def verify_claims(claims, documents):
     return evidence
 
 async def debate(case, emit):
+    """Run the panel. Individual agent failures are reported and skipped rather than aborting the case."""
     question, documents = case["question"], case["documents"]
     payload = {"question": question, "documents": documents}
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + debate_timeout()
+    failures = []
     await emit("case_started", {})
-    async def first(role, prompt):
-        result = await infer(role, prompt + " Use keys argument, claims (array of objects with statement, document_id, quote), missing_information.", payload)
-        result["agent"] = role
-        await emit("agent_argument", result)
-        return result
-    arguments = await asyncio.gather(*(first(r,p) for r,p in ROLES.items()))
-    async def rebut(role):
-        result = await infer(role, ROLES[role] + " Critique the independent arguments. Return rebuttal and missing_information.", {**payload, "arguments": arguments})
-        result["agent"] = role
-        await emit("rebuttal", result)
-        return result
-    rebuttals = await asyncio.gather(rebut("advocate"), rebut("skeptic"))
-    evidence = verify_claims([c for a in arguments for c in (a.get("claims") or []) if isinstance(a.get("claims"), list)], documents)
     findings = numeric_checks(documents)
+
+    def remaining():
+        return deadline - loop.time()
+
+    async def call(role, phase, instruction, data):
+        budget = remaining()
+        if budget < 2:
+            failures.append({"agent": role, "phase": phase, "error": "skipped: debate time budget exhausted"})
+            await emit("error", {"agent": role, "phase": phase, "message": "Skipped: debate time budget exhausted"})
+            return None
+        try:
+            result = await asyncio.wait_for(infer(role, instruction, data), timeout=budget)
+        except Exception as exc:
+            failures.append({"agent": role, "phase": phase, "error": type(exc).__name__})
+            await emit("error", {"agent": role, "phase": phase, "message": "Agent call failed", "type": type(exc).__name__})
+            return None
+        result["agent"] = role
+        return result
+
+    async def first(role, prompt):
+        result = await call(role, "argument", prompt + " Use keys argument, claims (array of objects with statement, document_id, quote), missing_information.", payload)
+        if result:
+            await emit("agent_argument", result)
+        return result
+    arguments = [a for a in await asyncio.gather(*(first(r, p) for r, p in ROLES.items())) if a]
+    if not arguments:
+        raise RuntimeError("Every panel agent failed; no live analysis is available")
+
+    rebuttals = []
+    if remaining() > 30:
+        async def rebut(role):
+            result = await call(role, "rebuttal", ROLES[role] + " Critique the independent arguments. Return rebuttal and missing_information.", {**payload, "arguments": arguments})
+            if result:
+                await emit("rebuttal", result)
+            return result
+        rebuttals = [r for r in await asyncio.gather(rebut("advocate"), rebut("skeptic")) if r]
+    else:
+        failures.append({"agent": "advocate,skeptic", "phase": "rebuttal", "error": "skipped: insufficient time budget"})
+
+    evidence = verify_claims([c for a in arguments if isinstance(a.get("claims"), list) for c in a["claims"]], documents)
     await emit("evidence_verified", {"evidence": evidence, "numeric_findings": findings, "note": "Quote matching confirms presence, not truth or entailment."})
-    verdict = await infer("judge", "Adjudicate the case. Return verdict, rationale, dissent, unknowns, proposed_actions (array of objects with description and evidence_ids, where evidence_ids only reference supplied evidence ids such as E1 or numeric finding ids such as N1). Distinguish matched quotations from independently verified facts. Do not execute actions.", {**payload, "arguments": arguments, "rebuttals": rebuttals, "evidence": evidence, "numeric_findings": findings})
+    verdict = await call("judge", "verdict", "Adjudicate the case. Return verdict, rationale, dissent, unknowns, proposed_actions (array of objects with description and evidence_ids, where evidence_ids only reference supplied evidence ids such as E1 or numeric finding ids such as N1). Distinguish matched quotations from independently verified facts. Do not execute actions.", {**payload, "arguments": arguments, "rebuttals": rebuttals, "evidence": evidence, "numeric_findings": findings})
+    if verdict is None:
+        verdict = fallback_verdict(findings, failures)
+    else:
+        verdict["judge_status"] = "ok"
+        if failures:
+            verdict["agent_failures"] = failures
     verdict["numeric_findings"] = findings
+    verdict["agents_completed"] = [a["agent"] for a in arguments]
     await emit("verdict", verdict)
     return verdict, evidence
