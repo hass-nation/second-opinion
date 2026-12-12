@@ -12,7 +12,9 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse, PlainTextResponse, FileResponse
 from pydantic import BaseModel, Field
-from uagents_core.contrib.protocols.chat import ChatMessage, TextContent
+from datetime import datetime, timezone
+from decimal import Decimal
+from uagents_core.contrib.protocols.chat import ChatAcknowledgement, ChatMessage, TextContent
 from uagents_core.envelope import Envelope
 from uagents_core.identity import Identity
 from uagents_core.utils.messages import parse_envelope, send_message_to_agent
@@ -131,7 +133,13 @@ async def run_case(case_id,payload):
     async def publish(kind,data):
         await emit(case_id,kind,data)
     try:
-        verdict,evidence=await (demo_debate if offline() else debate)(payload,publish)
+        if offline():
+            verdict,evidence=await demo_debate(payload,publish)
+        else:
+            verdict,evidence=await asyncio.wait_for(
+                debate(payload,publish),
+                timeout=15,
+            )
         with closing(connect()) as c,c:
             for description in verdict.get("proposed_actions",[]):
                 if isinstance(description,str) and description.strip():
@@ -251,6 +259,49 @@ async def send_acp_reply(destination, text):
         msg=ChatMessage([TextContent(text)]),
         sender=agent_identity,
     )
+async def send_acp_ack(destination, message):
+    if not agent_identity:
+        return
+    acknowledgement=ChatAcknowledgement(
+        timestamp=datetime.now(timezone.utc),
+        acknowledged_msg_id=message.msg_id,
+    )
+    await asyncio.to_thread(
+        send_message_to_agent,
+        destination=destination,
+        msg=acknowledgement,
+        sender=agent_identity,
+    )
+
+def quick_financial_summary(documents):
+    findings=numeric_checks(documents)
+    amounts={}
+    for finding in findings:
+        metric=finding.get("metric")
+        for observation in finding.get("observations",[]):
+            doc_id=observation.get("document_id")
+            if metric in {"revenue","profit"} and doc_id in {"management_report","audited_financial_statement"}:
+                amounts[(metric,doc_id)]=Decimal(observation["amount"])
+
+    lines=["Second Opinion — deterministic preliminary check"]
+    for metric in ("revenue","profit"):
+        management=amounts.get((metric,"management_report"))
+        audited=amounts.get((metric,"audited_financial_statement"))
+        if management is not None and audited is not None:
+            difference=abs(management-audited)
+            lines.append("{} differs by £{:,.0f} (management £{:,.0f}; audited £{:,.0f}).".format(metric.title(),difference,management,audited))
+    management_profit=amounts.get(("profit","management_report"))
+    management_revenue=amounts.get(("revenue","management_report"))
+    audited_profit=amounts.get(("profit","audited_financial_statement"))
+    audited_revenue=amounts.get(("revenue","audited_financial_statement"))
+    if management_profit is not None and management_revenue:
+        lines.append("Management profit margin: {:.2f}%.".format(management_profit/management_revenue*100))
+    if audited_profit is not None and audited_revenue:
+        lines.append("Audited profit margin: {:.2f}%.".format(audited_profit/audited_revenue*100))
+    if len(lines)==1:
+        return "Second Opinion received the case. The live review is starting; no investigation task has been executed."
+    lines.append("Preliminary arithmetic only. Confirm matching periods and accounting definitions; the live multi-agent verdict will follow.")
+    return " ".join(lines)
 
 def session_case(sender):
     with closing(connect()) as c:
@@ -258,6 +309,13 @@ def session_case(sender):
     return row["case_id"] if row else None
 
 async def process_acp_message(sender, text):
+    command = re.match(r"^\s*(approve|status)\s+([0-9a-f-]{8,})\s*$", text, re.I)
+    if not command:
+        try:
+            preliminary=quick_financial_summary(documents_from_chat(text))
+            await asyncio.wait_for(send_acp_reply(sender,preliminary),timeout=5)
+        except Exception as exc:
+            print("ACP preliminary response failed:", type(exc).__name__)
     async with acp_semaphore:
         try:
             command = re.match(r"^\s*(approve|status)\s+([0-9a-f-]{8,})\s*$", text, re.I)
@@ -340,5 +398,9 @@ async def handle_acp_message(env: Envelope):
         raise HTTPException(400,"Message text is required")
     if len(prompt) > 10000:
         raise HTTPException(413,"Message exceeds 10000 characters")
+    try:
+        await asyncio.wait_for(send_acp_ack(env.sender,message),timeout=5)
+    except Exception as exc:
+        print("ACP acknowledgement failed:", type(exc).__name__)
     asyncio.create_task(process_acp_message(env.sender,prompt))
     return {"status":"accepted"}
