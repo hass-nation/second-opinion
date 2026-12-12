@@ -51,7 +51,7 @@ async def infer(role, instruction, payload):
     config = inference_config(role)
     if not config:
         raise RuntimeError("Live model inference is not configured")
-    timeout = float(os.getenv("LLM_TIMEOUT_SECONDS", "90"))
+    timeout = min(float(os.getenv("LLM_TIMEOUT_SECONDS", "12")), 12.0)
     retries = max(1, min(int(os.getenv("LLM_MAX_ATTEMPTS", "3")), 5))
     request = {
         "model": config["model"],
