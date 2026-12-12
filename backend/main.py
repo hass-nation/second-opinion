@@ -1,4 +1,5 @@
 import asyncio
+import collections
 import contextvars
 import hmac
 import json
@@ -39,14 +40,50 @@ AGENTVERSE_AGENT_ENDPOINT = os.getenv(
 agent_identity = Identity.from_seed(SEED, 0) if SEED else None
 acp_semaphore = asyncio.Semaphore(2)
 
-@app.on_event("startup")
-async def register_agentverse_agent():
+AGENT_DESCRIPTION = ("Adversarial due-diligence agent: an advocate, skeptic, researcher and analyst independently review "
+                     "a business decision (e.g. an acquisition), deterministic checks find contradictory financial figures, "
+                     "and a judge returns a verdict with dissent, unknowns and approvable investigation tasks.")
+AGENT_README = """# Second Opinion — never trust a single intelligence
+
+Second Opinion reviews a business decision such as an acquisition, investment or vendor contract.
+
+**How it works**
+1. Paste the decision and the supporting documents (for example a management report and an audited financial statement).
+2. Four independent AI agents (advocate, skeptic, researcher, analyst) argue the case and cross-examine each other.
+3. Deterministic checks compare monetary figures across documents and compute differences and margins, and quotes are matched against the supplied text.
+4. A judge returns a verdict with rationale, dissent and unknowns, plus proposed due-diligence investigation tasks linked to evidence.
+5. Reply `approve <task ID>` to create a task and `status <task ID>` to check it. Nothing external is executed without approval.
+
+**Example**
+Should we acquire Acme Ltd? Management report: Revenue was £10 million. Profit was £2 million. Audited financial statement: Revenue was £7 million. Profit was £1 million.
+
+Use fictional or non-confidential data.
+"""
+AGENT_STARTER_PROMPTS = [
+    "Should we acquire Acme Ltd? Management report: Revenue was £10 million. Profit was £2 million. Audited financial statement: Revenue was £7 million. Profit was £1 million.",
+    "Review this investment for contradictions. Acquisition proposal: Valuation was $50 million based on revenue of $12 million. Audited statement: Revenue was $9 million.",
+]
+
+# In-memory diagnostics for the ASI:One path (no secrets): registration result and recent chat traffic.
+acp_diagnostics = {"registration": {"status": "not_attempted"}, "events": collections.deque(maxlen=30)}
+
+def acp_log(kind, **fields):
+    entry = {"at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "kind": kind, **fields}
+    acp_diagnostics["events"].append(entry)
+    print("ACP", json.dumps(entry, default=str))
+
+def short(address):
+    address = str(address or "")
+    return address[:14] + "…" + address[-6:] if len(address) > 24 else address
+
+def register_with_agentverse():
     if not AGENTVERSE_KEY or not SEED:
+        acp_diagnostics["registration"] = {"status": "skipped", "reason": "AGENTVERSE_KEY or AGENT_SEED_PHRASE not set"}
         print("Agentverse registration skipped: credentials are not configured")
-        return
+        return acp_diagnostics["registration"]
+    started = datetime.now(timezone.utc).isoformat(timespec="seconds")
     try:
-        await asyncio.to_thread(
-            register_chat_agent,
+        register_chat_agent(
             AGENTVERSE_AGENT_NAME,
             AGENTVERSE_AGENT_ENDPOINT,
             active=True,
@@ -54,10 +91,21 @@ async def register_agentverse_agent():
                 agentverse_api_key=AGENTVERSE_KEY,
                 agent_seed_phrase=SEED,
             ),
+            description=AGENT_DESCRIPTION,
+            readme=AGENT_README,
+            starter_prompts=AGENT_STARTER_PROMPTS,
+            metadata={"categories": ["finance", "due-diligence", "decision-making"], "tags": ["acquisition", "verification", "multi-agent"], "is_public": "True"},
         )
-        print("Agentverse registration submitted")
+        acp_diagnostics["registration"] = {"status": "registered", "at": started, "endpoint": AGENTVERSE_AGENT_ENDPOINT}
+        print("Agentverse registration succeeded for", AGENTVERSE_AGENT_ENDPOINT)
     except Exception as exc:
-        print("Agentverse registration failed:", type(exc).__name__)
+        acp_diagnostics["registration"] = {"status": "failed", "at": started, "endpoint": AGENTVERSE_AGENT_ENDPOINT, "error": type(exc).__name__ + ": " + str(exc)[:500]}
+        print("Agentverse registration failed:", type(exc).__name__, exc)
+    return acp_diagnostics["registration"]
+
+@app.on_event("startup")
+async def register_agentverse_agent():
+    await asyncio.to_thread(register_with_agentverse)
 
 def connect():
     c = sqlite3.connect(DB, timeout=10)
@@ -161,6 +209,18 @@ def health():
 def acp_health():
     return {"status":"OK - Agent is running"}
 
+@app.get("/acp/diagnostics")
+def acp_diagnostics_view():
+    """Public, secret-free view of the ASI:One path for debugging deployments."""
+    return {
+        "agent_address": agent_identity.address if agent_identity else None,
+        "endpoint": AGENTVERSE_AGENT_ENDPOINT,
+        "identity_configured": agent_identity is not None,
+        "inference_configured": not offline(),
+        "registration": acp_diagnostics["registration"],
+        "recent_events": list(acp_diagnostics["events"]),
+    }
+
 @app.get("/api/agents")
 def agents():
     return [{"id":r,"description":p} for r,p in ROLES.items()]+[{"id":"judge","description":"Adjudicate disputed claims"}]
@@ -191,6 +251,8 @@ async def run_case(case_id,payload):
                 c.execute("INSERT INTO events(case_id,kind,payload) VALUES(?,?,?)",(case_id,"action_proposed",json.dumps(action)))
             c.execute("UPDATE cases SET verdict=?,evidence=?,status='completed' WHERE id=?",(json.dumps(verdict),json.dumps(evidence),case_id))
     except Exception as exc:
+        print("Debate failed for case",case_id,type(exc).__name__,exc)
+        acp_log("debate_failed",case_id=case_id,error=type(exc).__name__+": "+str(exc)[:300])
         await publish("error",{"message":"Debate failed","type":type(exc).__name__})
         with closing(connect()) as c,c:
             c.execute("UPDATE cases SET status='failed' WHERE id=?",(case_id,))
@@ -348,9 +410,13 @@ def _deliver(destination, msg):
         sender=agent_identity,
         session_id=acp_session.get(),
     )
+    kind=type(msg).__name__
     if not isinstance(statuses,list) or not any(getattr(s,"status",None) in (DeliveryStatus.SENT,DeliveryStatus.DELIVERED) for s in statuses):
         details=[getattr(s,"detail",str(s)) for s in statuses] if isinstance(statuses,list) else [str(statuses)]
-        raise RuntimeError("ACP delivery to "+destination+" failed: "+("; ".join(details) or "no endpoints resolved for destination"))
+        error="; ".join(details) or "no endpoints resolved for destination"
+        acp_log("outbound_failed",message=kind,to=short(destination),session=acp_session.get(),error=error[:300])
+        raise RuntimeError("ACP delivery to "+destination+" failed: "+error)
+    acp_log("outbound_sent",message=kind,to=short(destination),session=acp_session.get(),endpoints=[getattr(s,"endpoint","") for s in statuses])
     return statuses
 
 async def send_acp_reply(destination, text):
@@ -480,7 +546,8 @@ async def process_acp_message(sender, text, preliminary_sent=False):
             lines.append("Evidence quotations are checked for exact presence; that does not prove the quoted claim is true.")
             await send_acp_reply(sender,"\n".join(lines))
         except Exception as exc:
-            print("ACP request failed:", type(exc).__name__)
+            print("ACP request failed:", type(exc).__name__, exc)
+            acp_log("request_failed",sender=short(sender),error=type(exc).__name__+": "+str(exc)[:300])
             try:
                 await send_acp_reply(sender,"Second Opinion could not complete this request. Check service logs and retry.")
             except Exception:
@@ -494,11 +561,15 @@ async def handle_acp_message(env: Envelope):
     try:
         message = parse_envelope(env, {ChatMessage, ChatAcknowledgement})
     except Exception as exc:
+        acp_log("inbound_invalid",sender=short(env.sender),session=env.session,schema=env.schema_digest,error=type(exc).__name__)
         raise HTTPException(400,"Invalid Agent Chat Protocol message") from exc
+    acp_log("inbound",message=type(message).__name__ if not isinstance(message,str) else "unknown",sender=short(env.sender),session=env.session,
+            text_chars=len(message.text()) if isinstance(message,ChatMessage) else None)
     if isinstance(message, ChatAcknowledgement):
         # ASI:One acknowledges our replies; nothing to do.
         return {"status":"acknowledged"}
     if not isinstance(message, ChatMessage):
+        acp_log("inbound_unsupported",sender=short(env.sender),session=env.session,schema=env.schema_digest)
         raise HTTPException(400,"Invalid Agent Chat Protocol message")
     prompt = message.text().strip()
     try:
