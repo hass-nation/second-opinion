@@ -1,9 +1,9 @@
 name: Backend checks
 on:
   push:
-    branches: [main, 'feature/engine']
+    branches: [main, 'feature/engine', 'feature/frontend']
   pull_request:
-    paths: ['backend/**', '.github/workflows/backend-ci.yml']
+    paths: ['backend/**', 'backend/demo.html', '.github/workflows/backend-ci.yml']
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -17,4 +17,19 @@ jobs:
           python-version: '3.11'
       - run: pip install -r requirements.txt
       - run: python -m compileall -q .
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: Check embedded frontend JavaScript
+        run: |
+          python - <<'PY'
+          import re
+          from pathlib import Path
+          page = Path("demo.html").read_text(encoding="utf-8")
+          match = re.search(r"<script>([\s\S]*?)</script>", page)
+          if not match:
+              raise SystemExit("No inline frontend script found")
+          Path("/tmp/second-opinion-demo.js").write_text(match.group(1), encoding="utf-8")
+          PY
+          node --check /tmp/second-opinion-demo.js
       - run: python -m unittest discover -v
