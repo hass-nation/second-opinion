@@ -228,28 +228,20 @@ def documents_from_chat(text):
         "acquisition proposal": "acquisition_proposal",
         "supporting document": "supporting_document",
     }
-    documents = []
-    current_id = "asi1_submission"
-    current_lines = []
-    found_heading = False
-    for line in text.splitlines():
-        match = re.match(r"^\s*([^:]{3,60}):\s*(.*)$", line)
-        label = match.group(1).strip().lower() if match else ""
-        if label in headings:
-            found_heading = True
-            if current_lines:
-                documents.append({"id":current_id,"text":"\n".join(current_lines).strip()})
-            current_id = headings[label]
-            current_lines = [match.group(2)] if match.group(2).strip() else []
-        else:
-            current_lines.append(line)
-    if current_lines:
-        documents.append({"id":current_id,"text":"\n".join(current_lines).strip()})
-    documents = [d for d in documents if d["text"]]
-    if not found_heading or not documents:
-        return [{"id":"asi1_submission","text":text}]
+    heading_pattern=re.compile(r"(?i)(?<!\\w)(management report|audited financial statement|audited statement|acquisition proposal|supporting document):")
+    matches=list(heading_pattern.finditer(text))
+    if not matches:
+        return [{"id":"asi1_submission","text":text.strip()}]
+    documents=[]
+    prefix=text[:matches[0].start()].strip()
+    if prefix:
+        documents.append({"id":"asi1_submission","text":prefix})
+    for index,match in enumerate(matches):
+        next_start=matches[index+1].start() if index+1<len(matches) else len(text)
+        section=text[match.end():next_start].strip()
+        if section:
+            documents.append({"id":headings[match.group(1).lower()],"text":section})
     return documents[:10]
-
 async def send_acp_reply(destination, text):
     if not agent_identity:
         return
