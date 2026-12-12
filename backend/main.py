@@ -22,6 +22,7 @@ from uagents_core.utils.registration import register_chat_agent, RegistrationReq
 
 from demo import demo_debate
 from engine import debate, ROLES, inference_configured
+from numeric import numeric_checks
 
 app = FastAPI(title="Second Opinion")
 app.add_middleware(CORSMiddleware, allow_origins=os.getenv("CORS_ORIGINS","http://localhost:5173").split(","), allow_methods=["*"], allow_headers=["*"])
@@ -68,6 +69,46 @@ with closing(connect()) as c, c:
     CREATE TABLE IF NOT EXISTS actions(id TEXT PRIMARY KEY, case_id TEXT, description TEXT, status TEXT);
     CREATE TABLE IF NOT EXISTS agent_sessions(sender TEXT PRIMARY KEY, case_id TEXT NOT NULL);
     """)
+    existing={r["name"] for r in c.execute("PRAGMA table_info(actions)")}
+    for column,ddl in (("evidence_ids","TEXT NOT NULL DEFAULT '[]'"),("owner","TEXT"),("created_at","TEXT"),("approved_at","TEXT")):
+        if column not in existing:
+            c.execute("ALTER TABLE actions ADD COLUMN "+column+" "+ddl)
+
+def now():
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+def action_row(row):
+    """Public task shape: evidence IDs decoded, owner explicit when unassigned."""
+    data=dict(row)
+    try:
+        ids=json.loads(data.get("evidence_ids") or "[]")
+    except ValueError:
+        ids=[]
+    data["evidence_ids"]=ids if isinstance(ids,list) else []
+    data["owner"]=data.get("owner") or "unassigned"
+    return data
+
+def normalize_proposals(raw, known_ids):
+    """Accept judge output as strings or {description, evidence_ids}; drop unknown evidence IDs."""
+    proposals=[]
+    seen=set()
+    for item in raw if isinstance(raw,list) else []:
+        if isinstance(item,str):
+            description,ids=item,[]
+        elif isinstance(item,dict):
+            description=item.get("description") or item.get("action") or ""
+            ids=item.get("evidence_ids") or []
+        else:
+            continue
+        if not isinstance(description,str) or not description.strip():
+            continue
+        description=description.strip()[:1000]
+        if description.lower() in seen:
+            continue
+        seen.add(description.lower())
+        ids=[i for i in ids if isinstance(i,str) and i in known_ids] if isinstance(ids,list) else []
+        proposals.append({"description":description,"evidence_ids":list(dict.fromkeys(ids))})
+    return proposals
 
 class Document(BaseModel):
     id: str
@@ -140,12 +181,12 @@ async def run_case(case_id,payload):
                 debate(payload,publish),
                 timeout=15,
             )
+        known_ids={e.get("id") for e in evidence if isinstance(e,dict)}|{f.get("id") for f in verdict.get("numeric_findings",[]) if isinstance(f,dict)}
         with closing(connect()) as c,c:
-            for description in verdict.get("proposed_actions",[]):
-                if isinstance(description,str) and description.strip():
-                    action_id=str(uuid.uuid4())
-                    c.execute("INSERT INTO actions VALUES(?,?,?,?)",(action_id,case_id,description,"proposed"))
-                    c.execute("INSERT INTO events(case_id,kind,payload) VALUES(?,?,?)",(case_id,"action_proposed",json.dumps({"id":action_id,"description":description,"status":"proposed"})))
+            for proposal in normalize_proposals(verdict.get("proposed_actions"),known_ids-{None}):
+                action={"id":str(uuid.uuid4()),"case_id":case_id,"description":proposal["description"],"status":"proposed","evidence_ids":proposal["evidence_ids"],"owner":"unassigned","created_at":now(),"approved_at":None}
+                c.execute("INSERT INTO actions(id,case_id,description,status,evidence_ids,owner,created_at) VALUES(?,?,?,?,?,?,?)",(action["id"],case_id,action["description"],"proposed",json.dumps(action["evidence_ids"]),None,action["created_at"]))
+                c.execute("INSERT INTO events(case_id,kind,payload) VALUES(?,?,?)",(case_id,"action_proposed",json.dumps(action)))
             c.execute("UPDATE cases SET verdict=?,evidence=?,status='completed' WHERE id=?",(json.dumps(verdict),json.dumps(evidence),case_id))
     except Exception as exc:
         await publish("error",{"message":"Debate failed","type":type(exc).__name__})
@@ -200,7 +241,7 @@ def evidence(case_id:str):
 def actions(case_id:str):
     get_case(case_id)
     with closing(connect()) as c:
-        return [dict(r) for r in c.execute("SELECT * FROM actions WHERE case_id=?",(case_id,))]
+        return [action_row(r) for r in c.execute("SELECT * FROM actions WHERE case_id=? ORDER BY rowid",(case_id,))]
 
 @app.post("/api/cases/{case_id}/actions/{action_id}/approve")
 def approve(case_id:str,action_id:str):
@@ -209,16 +250,62 @@ def approve(case_id:str,action_id:str):
         row=c.execute("SELECT * FROM actions WHERE id=? AND case_id=?",(action_id,case_id)).fetchone()
         if not row:
             raise HTTPException(404,"Action not found")
-        changed=c.execute("UPDATE actions SET status='task_created' WHERE id=? AND status='proposed'",(action_id,)).rowcount
-        result={**dict(row),"status":"task_created"}
+        # Approval only records an internal investigation task; no external system is touched.
+        # The conditional UPDATE makes repeated or concurrent approvals a no-op.
+        changed=c.execute("UPDATE actions SET status='task_created',approved_at=? WHERE id=? AND status='proposed'",(now(),action_id)).rowcount
+        result=action_row(c.execute("SELECT * FROM actions WHERE id=?",(action_id,)).fetchone())
         if changed:
             c.execute("INSERT INTO events(case_id,kind,payload) VALUES(?,?,?)",(case_id,"action_completed",json.dumps(result)))
-        return result
+        return {**result,"newly_approved":bool(changed)}
 
 @app.get("/api/cases/{case_id}/report",response_class=PlainTextResponse)
 def report(case_id:str):
-    result=verdict(case_id)
-    return "# Second Opinion decision report\n\n"+json.dumps(result,indent=2)+"\n\n## Evidence\n"+json.dumps(evidence(case_id),indent=2)+"\n\n## Investigation tasks\n"+json.dumps(actions(case_id),indent=2)
+    return render_report(case_id,verdict(case_id),evidence(case_id),actions(case_id))
+
+def _text(value):
+    if value is None or value=="" or value==[]:
+        return "None reported."
+    if isinstance(value,list):
+        return "\n".join("- "+_text(v).replace("\n"," ") for v in value)
+    if isinstance(value,dict):
+        return json.dumps(value,ensure_ascii=False)
+    return str(value)
+
+def _cell(value):
+    return str(value).replace("|","\\|").replace("\n"," ")
+
+def render_report(case_id,result,evidence_items,tasks):
+    mode="Offline demonstration (scripted roles, no AI inference)" if result.get("mode")=="offline_demo" else "Live multi-agent inference"
+    out=["# Second Opinion decision report","","- Case ID: `"+case_id+"`","- Mode: "+mode,"- Generated: "+now(),"",
+         "## Verdict","",_text(result.get("verdict")),"","## Rationale","",_text(result.get("rationale")),"",
+         "## Dissent","",_text(result.get("dissent")),"","## Unknowns","",_text(result.get("unknowns")),"",
+         "## Deterministic numerical checks",""]
+    findings=result.get("numeric_findings") or []
+    if findings:
+        out+=["| ID | Metric | Currency | Document | Quote | Amount |","|---|---|---|---|---|---|"]
+        for f in findings:
+            for o in f.get("observations",[]):
+                out.append("| "+" | ".join(_cell(x) for x in (f.get("id",""),f.get("metric",""),f.get("currency",""),o.get("document_id",""),o.get("quote",""),o.get("amount","")))+" |")
+        out+=["","Potential discrepancies only: check reporting periods, entities and accounting definitions before concluding contradiction."]
+    else:
+        out.append("No cross-document monetary discrepancies detected by the deterministic checker.")
+    out+=["","## Evidence",""]
+    if evidence_items:
+        out+=["| ID | Document | Quote | Status |","|---|---|---|---|"]
+        for e in evidence_items:
+            out.append("| "+" | ".join(_cell(x) for x in (e.get("id",""),e.get("document_id",""),e.get("quote",""),e.get("status","")))+" |")
+        out+=["","`quote_matched` confirms the quote appears verbatim in the named document; it does not prove the claim is true."]
+    else:
+        out.append("No evidence quotations were returned.")
+    out+=["","## Investigation tasks",""]
+    if tasks:
+        out+=["| Task ID | Description | Evidence | Owner | Status |","|---|---|---|---|---|"]
+        for t in tasks:
+            out.append("| "+" | ".join(_cell(x) for x in ("`"+t["id"]+"`",t["description"],", ".join(t["evidence_ids"]) or "—",t["owner"],t["status"]))+" |")
+        out+=["","Tasks are internal records. No email was sent and no external system was modified."]
+    else:
+        out.append("No investigation tasks were proposed.")
+    return "\n".join(out)+"\n"
 
 def documents_from_chat(text):
     headings = {
@@ -228,7 +315,7 @@ def documents_from_chat(text):
         "acquisition proposal": "acquisition_proposal",
         "supporting document": "supporting_document",
     }
-    heading_pattern=re.compile(r"(?i)(?<!\\w)(management report|audited financial statement|audited statement|acquisition proposal|supporting document):")
+    heading_pattern=re.compile(r"(?i)(?<!\w)(management report|audited financial statement|audited statement|acquisition proposal|supporting document):")
     matches=list(heading_pattern.finditer(text))
     if not matches:
         return [{"id":"asi1_submission","text":text.strip()}]
@@ -321,14 +408,16 @@ async def process_acp_message(sender, text):
                         await send_acp_reply(sender,"I couldn't find that proposed investigation task in this conversation. Send the task ID shown in my verdict.")
                         return
                     result=approve(case_id,supplied_id)
-                    await send_acp_reply(sender,"Investigation task created. Task ID: "+result["id"]+". Current status: "+result["status"]+". Use status "+result["id"]+" to retrieve it.")
+                    prefix="Investigation task created." if result["newly_approved"] else "This task was already approved; no duplicate was created."
+                    await send_acp_reply(sender,prefix+" Task ID: "+result["id"]+". Current status: "+result["status"]+". Owner: "+result["owner"]+". Use status "+result["id"]+" to retrieve it.")
                     return
                 with closing(connect()) as c:
                     row=c.execute("SELECT * FROM actions WHERE id=? AND case_id=?",(supplied_id,case_id or "")).fetchone()
                 if not row:
                     await send_acp_reply(sender,"I couldn't find that task in this conversation. Check the task ID and try again.")
                 else:
-                    await send_acp_reply(sender,"Task "+row["id"]+" status: "+row["status"]+". Investigation: "+row["description"])
+                    task=action_row(row)
+                    await send_acp_reply(sender,"Task "+task["id"]+" status: "+task["status"]+". Owner: "+task["owner"]+". Evidence: "+(", ".join(task["evidence_ids"]) or "none linked")+". Investigation: "+task["description"])
                 return
 
             if not agent_identity:
@@ -364,7 +453,8 @@ async def process_acp_message(sender, text):
             if proposals:
                 lines.append("Proposed internal investigation tasks:")
                 for action in proposals:
-                    lines.append("- "+action["description"]+" (task ID "+action["id"]+")")
+                    evidence_note=" [evidence "+", ".join(action["evidence_ids"])+"]" if action["evidence_ids"] else ""
+                    lines.append("- "+action["description"]+evidence_note+" (task ID "+action["id"]+")")
                 lines.append("To approve one, reply: approve <task ID>. To retrieve status: status <task ID>.")
             else:
                 lines.append("No investigation task was proposed. No action was executed.")

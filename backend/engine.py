@@ -97,11 +97,12 @@ def verify_claims(claims, documents):
     for claim in claims:
         if not isinstance(claim, dict):
             continue
+        claim = {k: v for k, v in claim.items() if k not in ("id", "status")}
         doc_id = claim.get("document_id")
         quote = claim.get("quote")
         matched = isinstance(quote, str) and bool(quote.strip()) and any(
             d["id"] == doc_id and quote in d["text"] for d in documents)
-        evidence.append({**claim, "status": "quote_matched" if matched else "unverified"})
+        evidence.append({**claim, "id": "E" + str(len(evidence) + 1), "status": "quote_matched" if matched else "unverified"})
     return evidence
 
 async def debate(case, emit):
@@ -123,7 +124,7 @@ async def debate(case, emit):
     evidence = verify_claims([c for a in arguments for c in (a.get("claims") or []) if isinstance(a.get("claims"), list)], documents)
     findings = numeric_checks(documents)
     await emit("evidence_verified", {"evidence": evidence, "numeric_findings": findings, "note": "Quote matching confirms presence, not truth or entailment."})
-    verdict = await infer("judge", "Adjudicate the case. Return verdict, rationale, dissent, unknowns, proposed_actions (array of strings). Distinguish matched quotations from independently verified facts. Do not execute actions.", {**payload, "arguments": arguments, "rebuttals": rebuttals, "evidence": evidence, "numeric_findings": findings})
+    verdict = await infer("judge", "Adjudicate the case. Return verdict, rationale, dissent, unknowns, proposed_actions (array of objects with description and evidence_ids, where evidence_ids only reference supplied evidence ids such as E1 or numeric finding ids such as N1). Distinguish matched quotations from independently verified facts. Do not execute actions.", {**payload, "arguments": arguments, "rebuttals": rebuttals, "evidence": evidence, "numeric_findings": findings})
     verdict["numeric_findings"] = findings
     await emit("verdict", verdict)
     return verdict, evidence
