@@ -14,10 +14,10 @@ ROLES = {
 
 ASI_ONE_ROLE_MODELS = {
     "advocate": "asi1",
-    "skeptic": "asi1-ultra",
+    "skeptic": "asi1",
     "researcher": "asi1-mini",
     "analyst": "asi1-mini",
-    "judge": "asi1-ultra",
+    "judge": "asi1",
 }
 RETRYABLE_STATUS_CODES = {408, 429, 500, 502, 503, 504}
 
@@ -51,8 +51,8 @@ async def infer(role, instruction, payload):
     config = inference_config(role)
     if not config:
         raise RuntimeError("Live model inference is not configured")
-    timeout = min(float(os.getenv("LLM_TIMEOUT_SECONDS", "12")), 12.0)
-    retries = max(1, min(int(os.getenv("LLM_MAX_ATTEMPTS", "3")), 5))
+    timeout = min(float(os.getenv("LLM_TIMEOUT_SECONDS", "8")), 8.0)
+    retries = max(1, min(int(os.getenv("LLM_MAX_ATTEMPTS", "1")), 2))
     request = {
         "model": config["model"],
         "temperature": 0.2,
