@@ -30,7 +30,8 @@ class DebateResilienceTests(unittest.TestCase):
             return {"argument": role, "claims": [{"statement": "x", "document_id": "a", "quote": "Revenue was £10 million."}]}
         verdict, evidence, events = run(fake)
         self.assertEqual(verdict["judge_status"], "ok")
-        self.assertEqual(verdict["agent_failures"], [{"agent": "analyst", "phase": "argument", "error": "TimeoutError"}])
+        self.assertEqual([(f["agent"], f["phase"]) for f in verdict["agent_failures"]], [("analyst", "argument")])
+        self.assertTrue(verdict["agent_failures"][0]["error"].startswith("TimeoutError"))
         self.assertNotIn("analyst", verdict["agents_completed"])
         self.assertEqual(evidence[0]["status"], "quote_matched")
         self.assertIn("error", [k for k, _ in events])
@@ -62,3 +63,26 @@ class ParseTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ProviderErrorTests(unittest.TestCase):
+    def test_http_error_detail_is_kept(self):
+        class Resp:
+            status_code = 401
+            text = '{"error": "invalid api key"}'
+
+        class Client:
+            def __init__(self, *a, **k): pass
+            async def __aenter__(self): return self
+            async def __aexit__(self, *a): return False
+            async def post(self, *a, **k): return Resp()
+
+        env = {"ASI_ONE_API_KEY": "secret-key-value"}
+        with mock.patch.dict(engine.os.environ, env), mock.patch.object(engine.httpx, "AsyncClient", Client):
+            with self.assertRaises(engine.ProviderError) as ctx:
+                asyncio.run(engine.infer("judge", "x", {}))
+        self.assertIn("HTTP 401", str(ctx.exception))
+        self.assertIn("invalid api key", str(ctx.exception))
+        self.assertNotIn("secret-key-value", str(ctx.exception))
+        with mock.patch.dict(engine.os.environ, env):
+            self.assertNotIn("secret-key-value", json.dumps(engine.inference_summary()))

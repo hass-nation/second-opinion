@@ -44,6 +44,21 @@ def inference_config(role=None):
         return None
     return {"key": key, "base_url": base.rstrip("/"), "model": model}
 
+class ProviderError(RuntimeError):
+    """Inference provider rejected a request; message carries status and body (never the key)."""
+
+def inference_summary():
+    """Secret-free description of the inference setup for diagnostics."""
+    base = inference_config()
+    if not base:
+        return {"configured": False}
+    return {
+        "configured": True,
+        "base_url": base["base_url"],
+        "models": {role: (inference_config(role) or {}).get("model") for role in list(ROLES) + ["judge"]},
+        "key_source": "ASI_ONE_API_KEY" if os.getenv("ASI_ONE_API_KEY") else ("LLM_API_KEY/OPENAI_API_KEY" if (os.getenv("LLM_API_KEY") or os.getenv("OPENAI_API_KEY")) else "NEBIUS_API_KEY"),
+    }
+
 def inference_configured():
     return inference_config() is not None
 
@@ -72,7 +87,11 @@ async def infer(role, instruction, payload):
                 if response.status_code in RETRYABLE_STATUS_CODES and attempt + 1 < retries:
                     await asyncio.sleep(min(2 ** attempt, 8))
                     continue
-                response.raise_for_status()
+                if response.status_code >= 400:
+                    raise ProviderError(
+                        "HTTP " + str(response.status_code) + " from " + config["base_url"] + " for model "
+                        + config["model"] + ": " + response.text[:300].replace("\n", " ")
+                    )
                 break
             except (httpx.TimeoutException, httpx.ConnectError):
                 if attempt + 1 >= retries:
@@ -155,8 +174,9 @@ async def debate(case, emit):
         try:
             result = await asyncio.wait_for(infer(role, instruction, data), timeout=budget)
         except Exception as exc:
-            failures.append({"agent": role, "phase": phase, "error": type(exc).__name__})
-            await emit("error", {"agent": role, "phase": phase, "message": "Agent call failed", "type": type(exc).__name__})
+            detail = (type(exc).__name__ + ": " + str(exc))[:400]
+            failures.append({"agent": role, "phase": phase, "error": detail})
+            await emit("error", {"agent": role, "phase": phase, "message": "Agent call failed", "type": type(exc).__name__, "detail": detail})
             return None
         result["agent"] = role
         return result
@@ -168,7 +188,7 @@ async def debate(case, emit):
         return result
     arguments = [a for a in await asyncio.gather(*(first(r, p) for r, p in ROLES.items())) if a]
     if not arguments:
-        raise RuntimeError("Every panel agent failed; no live analysis is available")
+        raise RuntimeError("Every panel agent failed; no live analysis is available. " + " | ".join(f["agent"] + ": " + f["error"] for f in failures))
 
     rebuttals = []
     if remaining() > 30:
