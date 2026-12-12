@@ -80,6 +80,37 @@ class ChatProtocolTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual([type(s["msg"]).__name__ for s in self.sent], ["ChatAcknowledgement"])
 
+    def test_diagnostics_record_inbound_and_outbound(self):
+        env, _ = self.post(ChatMessage([TextContent(CASE_TEXT)]))
+        with TestClient(main.app) as client:
+            data = client.get("/acp/diagnostics").json()
+        self.assertEqual(data["agent_address"], AGENT.address)
+        kinds = [e["kind"] for e in data["recent_events"]]
+        self.assertIn("inbound", kinds)
+        self.assertIn("outbound_sent", kinds)
+        self.assertNotIn("second opinion test agent seed", json.dumps(data))
+
+    def test_registration_sends_discoverability_fields(self):
+        calls = []
+        with mock.patch.object(main, "AGENTVERSE_KEY", "k"), mock.patch.object(main, "SEED", "s"), \
+             mock.patch.object(main, "register_chat_agent", lambda *a, **k: calls.append((a, k)) or True):
+            result = main.register_with_agentverse()
+        self.assertEqual(result["status"], "registered")
+        kwargs = calls[0][1]
+        self.assertTrue(kwargs["readme"].startswith("# Second Opinion"))
+        self.assertTrue(kwargs["description"])
+        self.assertTrue(kwargs["starter_prompts"])
+        self.assertEqual(kwargs["metadata"]["is_public"], "True")
+
+    def test_registration_failure_is_reported(self):
+        def boom(*a, **k):
+            raise RuntimeError("invalid api key")
+        with mock.patch.object(main, "AGENTVERSE_KEY", "k"), mock.patch.object(main, "SEED", "s"), \
+             mock.patch.object(main, "register_chat_agent", boom):
+            result = main.register_with_agentverse()
+        self.assertEqual(result["status"], "failed")
+        self.assertIn("invalid api key", result["error"])
+
     def test_failed_delivery_raises(self):
         with mock.patch.object(main, "send_message_to_agent", return_value=[]):
             with self.assertRaises(RuntimeError):
