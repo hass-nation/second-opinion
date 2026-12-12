@@ -3,6 +3,7 @@ import json
 import os
 import re
 import httpx
+from numeric import numeric_checks
 
 ROLES = {
     "advocate": "Build the strongest case in favor of the proposal.",
@@ -58,7 +59,9 @@ async def debate(case, emit):
         return result
     rebuttals = await asyncio.gather(rebut("advocate"), rebut("skeptic"))
     evidence = verify_claims([c for a in arguments for c in (a.get("claims") or []) if isinstance(a.get("claims"), list)], documents)
-    await emit("evidence_verified", {"evidence": evidence, "note": "Quote matching confirms presence, not truth or entailment."})
-    verdict = await infer("judge", "Adjudicate the case. Return verdict, rationale, dissent, unknowns, proposed_actions (array of strings). Distinguish matched quotations from independently verified facts. Do not execute actions.", {**payload, "arguments": arguments, "rebuttals": rebuttals, "evidence": evidence})
+    findings = numeric_checks(documents)
+    await emit("evidence_verified", {"evidence": evidence, "numeric_findings": findings, "note": "Quote matching confirms presence, not truth or entailment."})
+    verdict = await infer("judge", "Adjudicate the case. Return verdict, rationale, dissent, unknowns, proposed_actions (array of strings). Distinguish matched quotations from independently verified facts. Do not execute actions.", {**payload, "arguments": arguments, "rebuttals": rebuttals, "evidence": evidence, "numeric_findings": findings})
+    verdict["numeric_findings"] = findings
     await emit("verdict", verdict)
     return verdict, evidence
