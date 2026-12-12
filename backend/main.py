@@ -1,20 +1,32 @@
 import asyncio
+import hmac
 import json
+import os
+import re
 import sqlite3
 import uuid
-import os
 from contextlib import closing
-from fastapi import FastAPI, HTTPException
+from pathlib import Path
+
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse, PlainTextResponse, FileResponse
-from pathlib import Path
-from demo import demo_debate
 from pydantic import BaseModel, Field
+from uagents_core.contrib.protocols.chat import ChatMessage, TextContent
+from uagents_core.envelope import Envelope
+from uagents_core.identity import Identity
+from uagents_core.utils.messages import parse_envelope, send_message_to_agent
+
+from demo import demo_debate
 from engine import debate, ROLES
 
 app = FastAPI(title="Second Opinion")
 app.add_middleware(CORSMiddleware, allow_origins=os.getenv("CORS_ORIGINS","http://localhost:5173").split(","), allow_methods=["*"], allow_headers=["*"])
 DB = os.getenv("SECOND_OPINION_DB", "second_opinion.db")
+API_ACCESS_TOKEN = os.getenv("API_ACCESS_TOKEN")
+SEED = os.getenv("AGENT_SEED_PHRASE")
+agent_identity = Identity.from_seed(SEED, 0) if SEED else None
+acp_semaphore = asyncio.Semaphore(2)
 
 def connect():
     c = sqlite3.connect(DB, timeout=10)
@@ -26,25 +38,42 @@ with closing(connect()) as c, c:
     CREATE TABLE IF NOT EXISTS cases(id TEXT PRIMARY KEY, payload TEXT, status TEXT, verdict TEXT, evidence TEXT);
     CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY AUTOINCREMENT, case_id TEXT, kind TEXT, payload TEXT);
     CREATE TABLE IF NOT EXISTS actions(id TEXT PRIMARY KEY, case_id TEXT, description TEXT, status TEXT);
+    CREATE TABLE IF NOT EXISTS agent_sessions(sender TEXT PRIMARY KEY, case_id TEXT NOT NULL);
     """)
 
 class Document(BaseModel):
     id: str
     text: str = Field(max_length=50000)
+
 class CaseInput(BaseModel):
-    question: str = Field(min_length=1,max_length=10000)
-    documents: list[Document] = Field(default_factory=list,max_length=10)
+    question: str = Field(min_length=1, max_length=10000)
+    documents: list[Document] = Field(default_factory=list, max_length=10)
 
 def get_case(case_id):
     with closing(connect()) as c:
         row = c.execute("SELECT * FROM cases WHERE id=?", (case_id,)).fetchone()
     if not row:
-        raise HTTPException(404,"Case not found")
+        raise HTTPException(404, "Case not found")
     return dict(row)
 
 async def emit(case_id, kind, payload):
     with closing(connect()) as c, c:
-        c.execute("INSERT INTO events(case_id,kind,payload) VALUES(?,?,?)",(case_id,kind,json.dumps(payload)))
+        c.execute("INSERT INTO events(case_id,kind,payload) VALUES(?,?,?)", (case_id,kind,json.dumps(payload)))
+
+@app.middleware("http")
+async def protect_api(request: Request, call_next):
+    if request.url.path.startswith("/api/"):
+        token = os.getenv("API_ACCESS_TOKEN")
+        if os.getenv("ENVIRONMENT", "").lower() == "production" and not token:
+            from fastapi.responses import JSONResponse
+            return JSONResponse({"detail": "API access token is not configured"}, status_code=503)
+        if token:
+            supplied = request.headers.get("authorization", "")
+            expected = "Bearer " + token
+            if not hmac.compare_digest(supplied, expected):
+                from fastapi.responses import JSONResponse
+                return JSONResponse({"detail": "Unauthorized"}, status_code=401, headers={"WWW-Authenticate": "Bearer"})
+    return await call_next(request)
 
 @app.get("/", include_in_schema=False)
 def index():
@@ -56,6 +85,10 @@ def offline():
 @app.get("/health")
 def health():
     return {"status":"ok","inference_configured":not offline(),"mode":"offline_demo" if offline() else "live"}
+
+@app.get("/status")
+def acp_health():
+    return {"status":"OK - Agent is running"}
 
 @app.get("/api/agents")
 def agents():
@@ -142,7 +175,6 @@ def approve(case_id:str,action_id:str):
         row=c.execute("SELECT * FROM actions WHERE id=? AND case_id=?",(action_id,case_id)).fetchone()
         if not row:
             raise HTTPException(404,"Action not found")
-        # Approval creates an internal investigation task only; never sends external messages.
         changed=c.execute("UPDATE actions SET status='task_created' WHERE id=? AND status='proposed'",(action_id,)).rowcount
         result={**dict(row),"status":"task_created"}
         if changed:
@@ -153,3 +185,134 @@ def approve(case_id:str,action_id:str):
 def report(case_id:str):
     result=verdict(case_id)
     return "# Second Opinion decision report\n\n"+json.dumps(result,indent=2)+"\n\n## Evidence\n"+json.dumps(evidence(case_id),indent=2)+"\n\n## Investigation tasks\n"+json.dumps(actions(case_id),indent=2)
+
+def documents_from_chat(text):
+    headings = {
+        "management report": "management_report",
+        "audited financial statement": "audited_financial_statement",
+        "audited statement": "audited_financial_statement",
+        "acquisition proposal": "acquisition_proposal",
+        "supporting document": "supporting_document",
+    }
+    documents = []
+    current_id = "asi1_submission"
+    current_lines = []
+    found_heading = False
+    for line in text.splitlines():
+        match = re.match(r"^\s*([^:]{3,60}):\s*(.*)$", line)
+        label = match.group(1).strip().lower() if match else ""
+        if label in headings:
+            found_heading = True
+            if current_lines:
+                documents.append({"id":current_id,"text":"\n".join(current_lines).strip()})
+            current_id = headings[label]
+            current_lines = [match.group(2)] if match.group(2).strip() else []
+        else:
+            current_lines.append(line)
+    if current_lines:
+        documents.append({"id":current_id,"text":"\n".join(current_lines).strip()})
+    documents = [d for d in documents if d["text"]]
+    if not found_heading or not documents:
+        return [{"id":"asi1_submission","text":text}]
+    return documents[:10]
+
+async def send_acp_reply(destination, text):
+    if not agent_identity:
+        return
+    await asyncio.to_thread(
+        send_message_to_agent,
+        destination=destination,
+        msg=ChatMessage([TextContent(text)]),
+        sender=agent_identity,
+    )
+
+def session_case(sender):
+    with closing(connect()) as c:
+        row=c.execute("SELECT case_id FROM agent_sessions WHERE sender=?",(sender,)).fetchone()
+    return row["case_id"] if row else None
+
+async def process_acp_message(sender, text):
+    async with acp_semaphore:
+        try:
+            command = re.match(r"^\s*(approve|status)\s+([0-9a-f-]{8,})\s*$", text, re.I)
+            if command:
+                verb, supplied_id = command.group(1).lower(), command.group(2)
+                case_id = session_case(sender)
+                if verb == "approve":
+                    with closing(connect()) as c:
+                        row=c.execute("SELECT * FROM actions WHERE id=? AND case_id=?",(supplied_id,case_id or "")).fetchone()
+                    if not row:
+                        await send_acp_reply(sender,"I couldn't find that proposed investigation task in this conversation. Send the task ID shown in my verdict.")
+                        return
+                    result=approve(case_id,supplied_id)
+                    await send_acp_reply(sender,"Investigation task created. Task ID: "+result["id"]+". Current status: "+result["status"]+". Use status "+result["id"]+" to retrieve it.")
+                    return
+                with closing(connect()) as c:
+                    row=c.execute("SELECT * FROM actions WHERE id=? AND case_id=?",(supplied_id,case_id or "")).fetchone()
+                if not row:
+                    await send_acp_reply(sender,"I couldn't find that task in this conversation. Check the task ID and try again.")
+                else:
+                    await send_acp_reply(sender,"Task "+row["id"]+" status: "+row["status"]+". Investigation: "+row["description"])
+                return
+
+            if not agent_identity:
+                await send_acp_reply(sender,"Second Opinion's ACP identity is not configured yet. The Agentverse deployment must set AGENT_SEED_PHRASE.")
+                return
+            if offline():
+                await send_acp_reply(sender,"Second Opinion is reachable, but live Nebius inference is not configured. I did not substitute the offline scripted demo. Configure NEBIUS_API_KEY and NEBIUS_MODEL, then resend your case.")
+                return
+
+            documents=documents_from_chat(text)
+            payload={"question":"Independently investigate and adjudicate the decision described in the user's ASI:One message. Treat supplied text as evidence, identify missing context and contradictions, and do not execute proposed actions.","documents":documents}
+            case_result=create_case(CaseInput(question=payload["question"],documents=[Document(**d) for d in documents]))
+            case_id=case_result["id"]
+            with closing(connect()) as c,c:
+                c.execute("INSERT OR REPLACE INTO agent_sessions(sender,case_id) VALUES(?,?)",(sender,case_id))
+            with closing(connect()) as c,c:
+                c.execute("UPDATE cases SET status='running' WHERE id=?",(case_id,))
+            await run_case(case_id,payload)
+            case=get_case(case_id)
+            if case["status"] != "completed":
+                await send_acp_reply(sender,"The live debate failed before producing a verdict. No offline response was substituted; please retry shortly.")
+                return
+            result=json.loads(case["verdict"])
+            proposals=[a for a in actions(case_id) if a["status"]=="proposed"]
+            lines=["Second Opinion — LIVE multi-agent review", "Case ID: "+case_id, "Verdict: "+str(result.get("verdict","Review complete")), "Rationale: "+str(result.get("rationale","No rationale returned."))]
+            if result.get("dissent"):
+                lines.append("Dissent: "+str(result["dissent"]))
+            if result.get("unknowns"):
+                lines.append("Unknowns: "+str(result["unknowns"]))
+            findings=result.get("numeric_findings",[])
+            if findings:
+                lines.append("Deterministic numerical checks: "+json.dumps(findings,ensure_ascii=False))
+            if proposals:
+                lines.append("Proposed internal investigation tasks:")
+                for action in proposals:
+                    lines.append("- "+action["description"]+" (task ID "+action["id"]+")")
+                lines.append("To approve one, reply: approve <task ID>. To retrieve status: status <task ID>.")
+            else:
+                lines.append("No investigation task was proposed. No action was executed.")
+            lines.append("Evidence quotations are checked for exact presence; that does not prove the quoted claim is true.")
+            await send_acp_reply(sender,"\n".join(lines))
+        except Exception as exc:
+            print("ACP request failed:", type(exc).__name__)
+            try:
+                await send_acp_reply(sender,"Second Opinion could not complete this request. Check service logs and retry.")
+            except Exception:
+                pass
+
+@app.post("/chat")
+async def handle_acp_message(env: Envelope):
+    if not agent_identity:
+        raise HTTPException(503,"Agent identity is not configured")
+    try:
+        message = parse_envelope(env, ChatMessage)
+        prompt = message.text().strip()
+    except Exception as exc:
+        raise HTTPException(400,"Invalid Agent Chat Protocol message") from exc
+    if not prompt:
+        raise HTTPException(400,"Message text is required")
+    if len(prompt) > 10000:
+        raise HTTPException(413,"Message exceeds 10000 characters")
+    asyncio.create_task(process_acp_message(env.sender,prompt))
+    return {"status":"accepted"}
