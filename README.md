@@ -42,3 +42,23 @@ Separate branches and file ownership; coordinate API changes before merging. Nev
 Planning only; implementation, sponsor eligibility and deployment not yet verified.
 
 Research: https://arxiv.org/abs/2305.14325
+
+## Official challenge amendment — Beyond Conversation
+Source: photographed NERDCONF challenge statement, 12 Dec 2026.
+The system must solve a real-world problem, perform multi-step orchestration, use tools/data/APIs to produce executable outcomes, be registered on Agentverse and discoverable via ASI:One, and demonstrate the core workflow directly in ASI:One. The website is secondary.
+
+### P0 Action Engine
+Convert verdicts into a structured due-diligence action plan. Create a Markdown/JSON decision report and persistent investigation tasks with evidence IDs, owners (or unassigned), and status. Use deterministic document quote checks and numerical calculations; label unsupported claims. Require explicit case-specific user approval before sending emails or modifying external systems. No fake external actions. Return report and task IDs within ASI:One conversation; allow follow-up status queries. External email is optional, not a prerequisite.
+
+### Updated contracts
+POST /api/cases/{id}/actions -> proposed actions; POST /api/cases/{id}/actions/{action_id}/approve -> execute approved action idempotently; GET /api/cases/{id}/actions -> task state; GET /api/cases/{id}/report -> Markdown report. SSE adds action_proposed and action_completed.
+
+### Acceptance gates
+1. Find agent from ASI:One and submit fictional acquisition case.
+2. Run actual model calls, quote checks and calculations; show contradictory figures.
+3. Return verdict and actionable report in ASI:One, without requiring website.
+4. User approves a proposed task; persist it and return its ID; retrieve task status in a follow-up.
+5. Test repeated approval does not duplicate tasks; failed tools are shown as failed, not successful.
+
+### Revised ownership
+Engine owner: action schemas, approval, idempotency, persistent tasks, report generation. Integrations owner: Agentverse registration, chat protocol, ASI:One end-to-end demo, Nebius. Frontend owner: show action proposals, approval status and evidence; do not block core ASI:One workflow on frontend. P0 first; dashboard and additional sponsor work after end-to-end test.
