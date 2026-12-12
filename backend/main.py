@@ -155,6 +155,7 @@ async def run_case(case_id,payload):
         await publish("done",{})
 
 tasks=set()
+acp_tasks=set()
 @app.post("/api/cases/{case_id}/start")
 async def start(case_id:str):
     case=get_case(case_id)
@@ -300,9 +301,9 @@ def session_case(sender):
         row=c.execute("SELECT case_id FROM agent_sessions WHERE sender=?",(sender,)).fetchone()
     return row["case_id"] if row else None
 
-async def process_acp_message(sender, text):
+async def process_acp_message(sender, text, preliminary_sent=False):
     command = re.match(r"^\s*(approve|status)\s+([0-9a-f-]{8,})\s*$", text, re.I)
-    if not command:
+    if not command and not preliminary_sent:
         try:
             preliminary=quick_financial_summary(documents_from_chat(text))
             await asyncio.wait_for(send_acp_reply(sender,preliminary),timeout=5)
@@ -394,5 +395,17 @@ async def handle_acp_message(env: Envelope):
         await asyncio.wait_for(send_acp_ack(env.sender,message),timeout=5)
     except Exception as exc:
         print("ACP acknowledgement failed:", type(exc).__name__)
-    asyncio.create_task(process_acp_message(env.sender,prompt))
+
+    preliminary_sent=False
+    if not re.match(r"^\s*(approve|status)\s+[0-9a-f-]{8,}\s*$",prompt,re.I):
+        try:
+            preliminary=quick_financial_summary(documents_from_chat(prompt))
+            await asyncio.wait_for(send_acp_reply(env.sender,preliminary),timeout=5)
+            preliminary_sent=True
+        except Exception as exc:
+            print("ACP preliminary response failed:", type(exc).__name__)
+
+    task=asyncio.create_task(process_acp_message(env.sender,prompt,preliminary_sent))
+    acp_tasks.add(task)
+    task.add_done_callback(acp_tasks.discard)
     return {"status":"accepted"}
